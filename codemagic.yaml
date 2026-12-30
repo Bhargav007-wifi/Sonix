@@ -6,6 +6,7 @@
     environment:
       node: 22
       java: 21
+      xcode: 26.6
     scripts:
       - name: Build Web UI & Android Project
         script: |
@@ -30,7 +31,7 @@
     instance_type: mac_mini_m2
     environment:
       node: 22
-      xcode: latest
+      xcode: 27.3
     scripts:
       - name: Build Web UI & iOS Project
         script: |
