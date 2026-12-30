@@ -24,7 +24,7 @@ jobs:
       - name: Build Web UI & Android Project
         working-directory: frontend
         run: |
-          npm install
+          npm install --legacy-peer-deps
           npm run build
           npx cap add android
           npx --yes @capacitor/assets generate --android --iconBackgroundColor '#1a0b2e' --splashBackgroundColor '#07040e' || true
@@ -56,7 +56,7 @@ jobs:
       - name: Build Web UI & iOS Project
         working-directory: frontend
         run: |
-          npm install
+          npm install --legacy-peer-deps
           npm run build
           npx cap add ios
           npx --yes @capacitor/assets generate --ios --iconBackgroundColor '#1a0b2e' --splashBackgroundColor '#07040e' || true
@@ -66,12 +66,12 @@ jobs:
         working-directory: frontend
         run: |
           if [ -d "ios/App/App.xcworkspace" ]; then
-            xcodebuild -workspace ios/App/App.xcworkspace -scheme App -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" SYMROOT="$(pwd)/ios/build" build
+            xcodebuild -workspace ios/App/App.xcworkspace -scheme App -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CONFIGURATION_BUILD_DIR="$(pwd)/ios/build" build
           else
-            xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" SYMROOT="$(pwd)/ios/build" build
+            xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CONFIGURATION_BUILD_DIR="$(pwd)/ios/build" build
           fi
           mkdir -p Payload
-          cp -r ios/build/Release-iphoneos/App.app Payload/
+          cp -r ios/build/App.app Payload/
           zip -r ../Sonix-iOS.ipa Payload
 
       - name: Upload Sonix-iOS.ipa
