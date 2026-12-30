@@ -4,9 +4,8 @@
     max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
-      node: 22
+      node: 24
       java: 21
-      xcode: 26.6
     scripts:
       - name: Build Web UI & Android Project
         script: |
@@ -19,6 +18,7 @@
       - name: Compile Android APK
         script: |
           cd frontend/android
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
           chmod +x gradlew
           ./gradlew assembleDebug
           cp app/build/outputs/apk/debug/app-debug.apk ../../Sonix-Android.apk
@@ -30,8 +30,8 @@
     max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
-      node: 22
-      xcode: 27.3
+      node: 24
+      xcode: latest
     scripts:
       - name: Build Web UI & iOS Project
         script: |
