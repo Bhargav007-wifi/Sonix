@@ -1,0 +1,6 @@
+{
+  "name": "PULSE",
+  "description": "Obsidian-grade desktop and mobile PWA music player with lock-screen Media Session controls and automatic LAN server discovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

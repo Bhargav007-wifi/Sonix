@@ -1,0 +1,80 @@
+﻿<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <script>
+      (function () {
+        try {
+          var d = Object.getOwnPropertyDescriptor(window, 'fetch');
+          if (d && d.configurable && typeof d.get === 'function' && !d.set) {
+            Object.defineProperty(window, 'fetch', {
+              configurable: true,
+              enumerable: d.enumerable,
+              get: d.get,
+              set: function () {},
+            });
+          }
+        } catch (_) {}
+        var hasExt = function (str) {
+          return typeof str === 'string' && /(chrome|moz|safari)-extension:\/\//i.test(str);
+        };
+        window.addEventListener(
+          'error',
+          function (e) {
+            var stack = e && e.error && e.error.stack;
+            if (hasExt(e && e.filename) || hasExt(stack)) {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+        window.addEventListener(
+          'unhandledrejection',
+          function (e) {
+            var stack = e && e.reason && e.reason.stack;
+            if (hasExt(stack)) {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Sonix â€” Hi-Fi Music Player</title>
+    <meta
+      name="description"
+      content="Obsidian-grade desktop and mobile PWA music player with lock-screen Media Session controls and automatic LAN server discovery."
+    />
+    <meta property="og:title" content="Sonix â€” Hi-Fi Music Player" />
+    <meta
+      property="og:description"
+      content="Obsidian-grade desktop and mobile PWA music player with lock-screen Media Session controls and automatic LAN server discovery."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+
+    <!-- PWA & Mobile Web App Meta -->
+    <meta name="theme-color" content="#070709" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Sonix" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+
+    <!-- Curated Typography: Plus Jakarta Sans + DM Sans + JetBrains Mono -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#070709] text-zinc-100 antialiased selection:bg-rose-500/30 selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

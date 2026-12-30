@@ -1,0 +1,12 @@
+﻿{
+  "appId": "com.sonix.musicplayer",
+  "appName": "Sonix",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": true
+  },
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  }
+}
