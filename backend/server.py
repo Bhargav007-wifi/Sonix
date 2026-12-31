@@ -1,4 +1,5 @@
 ﻿import asyncio
+from contextlib import asynccontextmanager
 import os
 import subprocess
 import tempfile
@@ -12,7 +13,25 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
-app = FastAPI(title="Sonix Cloud API")
+HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global HTTP_CLIENT
+    HTTP_CLIENT = httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=httpx.Timeout(20.0, read=60.0),
+        limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
+    )
+    try:
+        yield
+    finally:
+        await HTTP_CLIENT.aclose()
+        HTTP_CLIENT = None
+
+
+app = FastAPI(title="Sonix Cloud API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,8 +44,12 @@ app.add_middleware(
 
 SEARCH_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 STREAM_CACHE: Dict[str, Tuple[float, str, Dict[str, str], str]] = {}
-SEARCH_TTL = 600
-STREAM_TTL = 900
+INFLIGHT_RESOLVES: Dict[str, asyncio.Task] = {}
+PREFETCH_TASK: Optional[asyncio.Task] = None
+ACTIVE_PLAYS = 0
+
+SEARCH_TTL = 900
+STREAM_TTL = 3600
 
 COOKIE_FILE: Optional[str] = None
 _env_cookies = os.environ.get("YT_COOKIES", "").strip()
@@ -64,6 +87,7 @@ def _base_ydl_opts(extra_args: Optional[Dict[str, Any]] = None, use_cookies: boo
         "noplaylist": True,
         "skip_download": True,
         "socket_timeout": 20,
+        "cachedir": "/tmp/yt-dlp-cache",
         "remote_components": ["ejs:github"],
     }
     if use_cookies and COOKIE_FILE:
@@ -129,85 +153,120 @@ def _extract_audio_sync(video_id: str) -> Tuple[str, Dict[str, str], str, str]:
     raise RuntimeError(" | ".join(errors))
 
 
+async def _do_resolve(video_id: str) -> Tuple[str, Dict[str, str], str]:
+    stream_url, headers, mime, _label = await asyncio.to_thread(_extract_audio_sync, video_id)
+    STREAM_CACHE[video_id] = (time.time(), stream_url, headers, mime)
+    return stream_url, headers, mime
+
+
 async def resolve_audio(video_id: str, force_refresh: bool = False) -> Tuple[str, Dict[str, str], str]:
     now = time.time()
     cached = STREAM_CACHE.get(video_id)
     if cached and not force_refresh and (now - cached[0]) < STREAM_TTL:
         return cached[1], cached[2], cached[3]
 
-    stream_url, headers, mime, _label = await asyncio.to_thread(_extract_audio_sync, video_id)
-    STREAM_CACHE[video_id] = (now, stream_url, headers, mime)
-    return stream_url, headers, mime
+    if force_refresh:
+        STREAM_CACHE.pop(video_id, None)
 
+    task = INFLIGHT_RESOLVES.get(video_id)
+    if task is None or task.done():
+        task = asyncio.create_task(_do_resolve(video_id))
+        INFLIGHT_RESOLVES[video_id] = task
 
-async def _close_upstream(resp: httpx.Response, client: httpx.AsyncClient) -> None:
     try:
-        await resp.aclose()
+        return await asyncio.shield(task)
     finally:
-        await client.aclose()
+        if task.done() and INFLIGHT_RESOLVES.get(video_id) is task:
+            INFLIGHT_RESOLVES.pop(video_id, None)
+
+
+async def _prefetch_top(video_ids: List[str]) -> None:
+    for vid in video_ids[:2]:
+        if ACTIVE_PLAYS > 0:
+            return
+        now = time.time()
+        cached = STREAM_CACHE.get(vid)
+        if cached and (now - cached[0]) < STREAM_TTL:
+            continue
+        try:
+            await resolve_audio(vid)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+
+async def _close_upstream(resp: httpx.Response) -> None:
+    await resp.aclose()
 
 
 async def proxy_audio(video_id: str, request: Request) -> StreamingResponse:
+    global ACTIVE_PLAYS
     last_err = "unknown error"
+    client = HTTP_CLIENT
+    if client is None:
+        raise HTTPException(status_code=503, detail="HTTP client not initialized")
 
-    for attempt in range(2):
-        try:
-            stream_url, ydl_headers, default_mime = await resolve_audio(video_id, force_refresh=(attempt == 1))
-        except Exception as exc:
-            last_err = f"extract failed: {exc}"
-            break
+    ACTIVE_PLAYS += 1
+    try:
+        for attempt in range(2):
+            try:
+                stream_url, ydl_headers, default_mime = await resolve_audio(video_id, force_refresh=(attempt == 1))
+            except Exception as exc:
+                last_err = f"extract failed: {exc}"
+                break
 
-        upstream_headers = {
-            "User-Agent": ydl_headers.get(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            ),
-            "Accept": "*/*",
-            "Accept-Encoding": "identity",
-        }
-        if ydl_headers.get("Referer"):
-            upstream_headers["Referer"] = ydl_headers["Referer"]
-        if request.headers.get("range"):
-            upstream_headers["Range"] = request.headers["range"]
+            upstream_headers = {
+                "User-Agent": ydl_headers.get(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                ),
+                "Accept": "*/*",
+                "Accept-Encoding": "identity",
+            }
+            if ydl_headers.get("Referer"):
+                upstream_headers["Referer"] = ydl_headers["Referer"]
+            if request.headers.get("range"):
+                upstream_headers["Range"] = request.headers["range"]
 
-        client = httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(25.0, read=60.0))
-        try:
-            req = client.build_request("GET", stream_url, headers=upstream_headers)
-            resp = await client.send(req, stream=True)
-        except Exception as exc:
-            await client.aclose()
-            last_err = f"upstream connect failed: {exc}"
-            STREAM_CACHE.pop(video_id, None)
-            continue
+            try:
+                req = client.build_request("GET", stream_url, headers=upstream_headers)
+                resp = await client.send(req, stream=True)
+            except Exception as exc:
+                last_err = f"upstream connect failed: {exc}"
+                STREAM_CACHE.pop(video_id, None)
+                continue
 
-        if resp.status_code >= 400:
-            code = resp.status_code
-            await _close_upstream(resp, client)
-            last_err = f"upstream HTTP {code}"
-            STREAM_CACHE.pop(video_id, None)
-            continue
+            if resp.status_code >= 400:
+                code = resp.status_code
+                await _close_upstream(resp)
+                last_err = f"upstream HTTP {code}"
+                STREAM_CACHE.pop(video_id, None)
+                continue
 
-        out_headers: Dict[str, str] = {
-            "Accept-Ranges": "bytes",
-            "Cache-Control": "no-store",
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, Content-Type",
-        }
-        for h in ("content-length", "content-range"):
-            if h in resp.headers:
-                out_headers[h.title()] = resp.headers[h]
+            out_headers: Dict[str, str] = {
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-store",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, Content-Type",
+            }
+            for h in ("content-length", "content-range"):
+                if h in resp.headers:
+                    out_headers[h.title()] = resp.headers[h]
 
-        content_type = resp.headers.get("content-type", default_mime)
-        if not content_type.startswith("audio/") and not content_type.startswith("video/"):
-            content_type = default_mime
+            content_type = resp.headers.get("content-type", default_mime)
+            if not content_type.startswith("audio/") and not content_type.startswith("video/"):
+                content_type = default_mime
 
-        return StreamingResponse(
-            resp.aiter_bytes(chunk_size=65536),
-            status_code=resp.status_code,
-            headers=out_headers,
-            media_type=content_type,
-            background=BackgroundTask(_close_upstream, resp, client),
-        )
+            return StreamingResponse(
+                resp.aiter_bytes(chunk_size=16384),
+                status_code=resp.status_code,
+                headers=out_headers,
+                media_type=content_type,
+                background=BackgroundTask(_close_upstream, resp),
+            )
+    finally:
+        ACTIVE_PLAYS = max(0, ACTIVE_PLAYS - 1)
 
     raise HTTPException(status_code=502, detail=f"Upstream audio stream failed: {last_err}")
 
@@ -229,36 +288,46 @@ def library():
 @app.get("/search")
 @app.get("/api/search")
 async def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1, le=30)):
+    global PREFETCH_TASK
     key = f"{q.strip().lower()}:{limit}"
     now = time.time()
     cached = SEARCH_CACHE.get(key)
     if cached and (now - cached[0]) < SEARCH_TTL:
-        return {"tracks": cached[1], "cached": True}
+        tracks = cached[1]
+        is_cached = True
+    else:
+        def _do_search() -> List[Dict[str, Any]]:
+            ydl_opts = _base_ydl_opts(use_cookies=False)
+            ydl_opts["extract_flat"] = True
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
+            entries = (info or {}).get("entries") or []
+            result: List[Dict[str, Any]] = []
+            for item in entries:
+                if not item or not item.get("id"):
+                    continue
+                thumbs = item.get("thumbnails") or []
+                cover = thumbs[-1].get("url", "") if thumbs else (item.get("thumbnail") or "")
+                result.append({
+                    "id": item.get("id"),
+                    "title": item.get("title") or "Untitled",
+                    "artist": item.get("uploader") or item.get("channel") or "Unknown",
+                    "duration": item.get("duration") or 0,
+                    "cover": cover,
+                })
+            return result
 
-    def _do_search() -> List[Dict[str, Any]]:
-        ydl_opts = _base_ydl_opts(use_cookies=False)
-        ydl_opts["extract_flat"] = True
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
-        entries = (info or {}).get("entries") or []
-        tracks: List[Dict[str, Any]] = []
-        for item in entries:
-            if not item or not item.get("id"):
-                continue
-            thumbs = item.get("thumbnails") or []
-            cover = thumbs[-1].get("url", "") if thumbs else (item.get("thumbnail") or "")
-            tracks.append({
-                "id": item.get("id"),
-                "title": item.get("title") or "Untitled",
-                "artist": item.get("uploader") or item.get("channel") or "Unknown",
-                "duration": item.get("duration") or 0,
-                "cover": cover,
-            })
-        return tracks
+        tracks = await asyncio.to_thread(_do_search)
+        SEARCH_CACHE[key] = (now, tracks)
+        is_cached = False
 
-    tracks = await asyncio.to_thread(_do_search)
-    SEARCH_CACHE[key] = (now, tracks)
-    return {"tracks": tracks, "cached": False}
+    # Pre-resolve top 2 results in the background while the user chooses a track
+    if tracks:
+        if PREFETCH_TASK and not PREFETCH_TASK.done():
+            PREFETCH_TASK.cancel()
+        PREFETCH_TASK = asyncio.create_task(_prefetch_top([t["id"] for t in tracks if t.get("id")]))
+
+    return {"tracks": tracks, "cached": is_cached}
 
 
 @app.get("/api/debug/{video_id}")
@@ -267,20 +336,23 @@ async def debug_stream(video_id: str):
         deno_ver = subprocess.check_output(["deno", "--version"], text=True, timeout=5).splitlines()[0]
     except Exception as exc:
         deno_ver = f"missing ({exc})"
+    t0 = time.perf_counter()
     try:
-        stream_url, _, mime, label = await asyncio.to_thread(_extract_audio_sync, video_id)
+        stream_url, _, mime = await resolve_audio(video_id)
         return {
             "ok": True,
+            "ms": int((time.perf_counter() - t0) * 1000),
+            "cached": video_id in STREAM_CACHE,
             "deno": deno_ver,
             "yt_dlp": yt_dlp.version.__version__,
             "cookies": bool(COOKIE_FILE),
-            "client": label,
             "mime": mime,
             "url_prefix": stream_url[:90],
         }
     except Exception as exc:
         return {
             "ok": False,
+            "ms": int((time.perf_counter() - t0) * 1000),
             "deno": deno_ver,
             "yt_dlp": yt_dlp.version.__version__,
             "cookies": bool(COOKIE_FILE),
