@@ -11,6 +11,7 @@ interface LibraryViewProps {
   onChangeFilter: (filter: 'all' | 'liked') => void;
   currentTrackId: string | null;
   isPlaying: boolean;
+  isBuffering?: boolean;
   likedIds: Set<string>;
   onPlayTrack: (track: Track, contextList?: Track[]) => void;
   onPlayShuffleAll: (list: Track[]) => void;
@@ -25,6 +26,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onChangeFilter,
   currentTrackId,
   isPlaying,
+  isBuffering = false,
   likedIds,
   onPlayTrack,
   onPlayShuffleAll,
@@ -251,6 +253,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 index={idx}
                 isCurrent={track.id === currentTrackId}
                 isPlaying={isPlaying}
+                isBuffering={isBuffering}
                 isLiked={likedIds.has(track.id)}
                 onPlay={() => onPlayTrack(track, visibleTracks)}
                 onToggleLike={() => onToggleLike(track.id)}

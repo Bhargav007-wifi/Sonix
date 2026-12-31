@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Library,
   ListMusic,
+  Loader2,
   Pause,
   Play,
   Search,
@@ -15,6 +16,7 @@ interface MobileBottomDockProps {
   onSelectTab: (tab: NavTab) => void;
   currentTrack: Track | null;
   isPlaying: boolean;
+  isBuffering?: boolean;
   currentTime: number;
   duration: number;
   onTogglePlay: () => void;
@@ -27,6 +29,7 @@ export const MobileBottomDock: React.FC<MobileBottomDockProps> = ({
   onSelectTab,
   currentTrack,
   isPlaying,
+  isBuffering = false,
   currentTime,
   duration,
   onTogglePlay,
@@ -86,9 +89,11 @@ export const MobileBottomDock: React.FC<MobileBottomDockProps> = ({
                   onTogglePlay();
                 }}
                 className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-white active:scale-90 transition-transform cursor-pointer"
-                aria-label={isPlaying ? 'Pause' : 'Play'}
+                aria-label={isBuffering ? 'Loading audio' : isPlaying ? 'Pause' : 'Play'}
               >
-                {isPlaying ? (
+                {isBuffering ? (
+                  <Loader2 className="w-[22px] h-[22px] animate-spin text-rose-400" />
+                ) : isPlaying ? (
                   <Pause className="w-[22px] h-[22px] fill-current" />
                 ) : (
                   <Play className="w-[22px] h-[22px] fill-current translate-x-[1px]" />

@@ -14,6 +14,7 @@
   const BACKEND_PATH_RE = /^\/(api|audio|stream|play|proxy|track|search|health|library|download)\b/i;
 
   const getServer = () => (localStorage.getItem(SERVER_KEY) || DEFAULT_SERVER).replace(/\/+$/, "");
+  (window as any).__sonixGetServer = getServer;
 
   const rewriteUrl = (raw: string): string => {
     const base = getServer();
@@ -146,11 +147,12 @@
       padding-top: calc(var(--sx-safe-top) + 46px) !important;
       padding-bottom: var(--sx-safe-bottom) !important;
     }
-    #sonix-srv-btn, #sonix-pl-btn, [data-sonix-top-pill="1"] {
+    #sonix-srv-btn, #sonix-pl-btn, #sonix-theme-btn, [data-sonix-top-pill="1"] {
       top: calc(var(--sx-safe-top) + 8px) !important;
       padding: 5px 10px !important;
       font-size: 11px !important;
     }
+    #sonix-theme-btn { right: 12px !important; }
     #sonix-pl-btn { right: 102px !important; }
     #sonix-srv-btn { right: 204px !important; }
     #sonix-pl-drawer, #sonix-theme-panel {

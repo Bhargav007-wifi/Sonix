@@ -35,6 +35,9 @@ export function getAutoApiBaseUrl(): string {
   if (typeof window === 'undefined') {
     return `http://localhost:${DEFAULT_API_PORT}`;
   }
+  if ((window as any).__sonixMobileBridge && typeof (window as any).__sonixGetServer === 'function') {
+    return (window as any).__sonixGetServer();
+  }
   const hostname = window.location.hostname || 'localhost';
   return `http://${hostname}:${DEFAULT_API_PORT}`;
 }
@@ -91,6 +94,7 @@ export function isLocalOrLanHost(hostname: string): boolean {
 export function shouldAttemptLanFetch(): boolean {
   if (getSavedCustomHost()) return true;
   if (typeof window === 'undefined') return false;
+  if ((window as any).__sonixMobileBridge) return true;
   return isLocalOrLanHost(window.location.hostname || '');
 }
 
@@ -142,8 +146,17 @@ function normalizeRemoteTrack(raw: RawRemoteTrack, baseUrl: string, idx: number)
   };
 }
 
-async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 2200): Promise<T> {
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  timeoutMs = 2200,
+  externalSignal?: AbortSignal
+): Promise<T> {
+  if (externalSignal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
@@ -156,6 +169,7 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 2200): Promise<T
     return (await response.json()) as T;
   } finally {
     window.clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -212,11 +226,15 @@ export async function fetchLibraryTracks(): Promise<{ tracks: Track[]; fromServe
 
 export async function searchTracksApi(
   query: string,
-  localTracks: Track[]
+  localTracks: Track[],
+  signal?: AbortSignal
 ): Promise<{ tracks: Track[]; fromServer: boolean }> {
   const trimmed = query.trim();
   if (!trimmed) {
     return { tracks: localTracks, fromServer: false };
+  }
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
   }
 
   if (shouldAttemptLanFetch()) {
@@ -225,11 +243,13 @@ export async function searchTracksApi(
       `/api/search?q=${encodeURIComponent(trimmed)}`,
       `/search?q=${encodeURIComponent(trimmed)}`,
     ]) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       try {
-        const data = await fetchJsonWithTimeout<RawRemoteTrack[] | { results?: RawRemoteTrack[]; tracks?: RawRemoteTrack[] }>(
-          `${baseUrl}${endpoint}`,
-          2500
-        );
+        const data = await fetchJsonWithTimeout<
+          RawRemoteTrack[] | { results?: RawRemoteTrack[]; tracks?: RawRemoteTrack[] }
+        >(`${baseUrl}${endpoint}`, 15000, signal);
         const list = Array.isArray(data) ? data : data.results ?? data.tracks ?? [];
         if (list.length > 0) {
           return {
@@ -237,10 +257,23 @@ export async function searchTracksApi(
             fromServer: true,
           };
         }
-      } catch {
-        // Fall back to instant client-side search across library
+        // Valid 200 response with 0 results — no need to retry alternate alias
+        break;
+      } catch (err) {
+        if (signal?.aborted) {
+          throw err;
+        }
+        // Do not wait another 15s on fallback endpoint if the first timed out
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          break;
+        }
+        // Try alternate endpoint or fall back to local search
       }
     }
+  }
+
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
   }
 
   const lower = trimmed.toLowerCase();

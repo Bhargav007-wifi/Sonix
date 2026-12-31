@@ -45,7 +45,7 @@
     return an;
   };
 
-  const origConnect = AudioNode.prototype.connect;
+  const origConnect: (...args: any[]) => any = AudioNode.prototype.connect as any;
   (AudioNode.prototype as any).connect = function (destination: any, ...rest: any[]) {
     try {
       if (

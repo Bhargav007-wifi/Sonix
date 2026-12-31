@@ -8,6 +8,7 @@ interface SearchViewProps {
   allTracks: Track[];
   currentTrackId: string | null;
   isPlaying: boolean;
+  isBuffering?: boolean;
   likedIds: Set<string>;
   onPlayTrack: (track: Track, contextList?: Track[]) => void;
   onToggleLike: (trackId: string) => void;
@@ -18,6 +19,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   allTracks,
   currentTrackId,
   isPlaying,
+  isBuffering = false,
   likedIds,
   onPlayTrack,
   onToggleLike,
@@ -49,20 +51,27 @@ export const SearchView: React.FC<SearchViewProps> = ({
     }
 
     setIsSearching(true);
+    const controller = new AbortController();
     const timer = window.setTimeout(async () => {
-      const { tracks } = await searchTracksApi(trimmed, allTracks);
-      if (cancelled) return;
-      const finalTracks =
-        selectedGenre === 'All'
-          ? tracks
-          : tracks.filter((t) => t.genre === selectedGenre);
-      setResults(finalTracks);
-      setIsSearching(false);
-    }, 160);
+      try {
+        const { tracks } = await searchTracksApi(trimmed, allTracks, controller.signal);
+        if (cancelled || controller.signal.aborted) return;
+        const finalTracks =
+          selectedGenre === 'All'
+            ? tracks
+            : tracks.filter((t) => t.genre === selectedGenre);
+        setResults(finalTracks);
+        setIsSearching(false);
+      } catch {
+        if (cancelled || controller.signal.aborted) return;
+        setIsSearching(false);
+      }
+    }, 450);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      controller.abort();
     };
   }, [query, selectedGenre, allTracks]);
 
@@ -79,7 +88,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
       <div className="relative">
         <SearchIcon className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 w-[18px] h-[18px] text-zinc-400" />
         <input
-          type="search"
+          type="text"
+          inputMode="search"
+          enterKeyHint="search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Search tracks, artists, albums..."
@@ -131,10 +142,14 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
       {results.length === 0 ? (
         <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-10 text-center">
-          <p className="text-sm font-medium text-zinc-300">No matching tracks found</p>
-          <p className="mt-1 text-xs text-zinc-500">
-            Try a different artist name, album title, or reset the genre filter.
+          <p className="text-sm font-medium text-zinc-300">
+            {isSearching ? 'Searching tracks...' : 'No matching tracks found'}
           </p>
+          {!isSearching && (
+            <p className="mt-1 text-xs text-zinc-500">
+              Try a different artist name, album title, or reset the genre filter.
+            </p>
+          )}
         </div>
       ) : (
         <div className="divide-y divide-white/[0.04]">
@@ -145,6 +160,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
               index={idx}
               isCurrent={track.id === currentTrackId}
               isPlaying={isPlaying}
+              isBuffering={isBuffering}
               isLiked={likedIds.has(track.id)}
               onPlay={() => onPlayTrack(track, results)}
               onToggleLike={() => onToggleLike(track.id)}

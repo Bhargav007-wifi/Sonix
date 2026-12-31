@@ -3,6 +3,7 @@ import {
   ChevronDown,
   Heart,
   ListMusic,
+  Loader2,
   Pause,
   Play,
   Repeat,
@@ -20,6 +21,7 @@ interface NowPlayingSheetProps {
   onClose: () => void;
   track: Track | null;
   isPlaying: boolean;
+  isBuffering?: boolean;
   currentTime: number;
   duration: number;
   shuffle: boolean;
@@ -40,6 +42,7 @@ export const NowPlayingSheet: React.FC<NowPlayingSheetProps> = ({
   onClose,
   track,
   isPlaying,
+  isBuffering = false,
   currentTime,
   duration,
   shuffle,
@@ -260,9 +263,11 @@ export const NowPlayingSheet: React.FC<NowPlayingSheetProps> = ({
               type="button"
               onClick={onTogglePlay}
               className="w-16 h-16 flex items-center justify-center rounded-full bg-white text-zinc-950 shadow-[0_8px_30px_rgba(255,255,255,0.2)] active:scale-95 transition-transform cursor-pointer"
-              aria-label={isPlaying ? 'Pause' : 'Play'}
+              aria-label={isBuffering ? 'Loading audio' : isPlaying ? 'Pause' : 'Play'}
             >
-              {isPlaying ? (
+              {isBuffering ? (
+                <Loader2 className="w-7 h-7 animate-spin text-zinc-950" />
+              ) : isPlaying ? (
                 <Pause className="w-7 h-7 fill-current" />
               ) : (
                 <Play className="w-7 h-7 fill-current translate-x-[2px]" />

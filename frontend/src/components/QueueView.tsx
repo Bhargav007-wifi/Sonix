@@ -7,6 +7,7 @@ interface QueueViewProps {
   queue: Track[];
   currentIndex: number;
   isPlaying: boolean;
+  isBuffering?: boolean;
   likedIds: Set<string>;
   onSelectQueueIndex: (track: Track, queueList: Track[]) => void;
   onToggleLike: (trackId: string) => void;
@@ -18,6 +19,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
   queue,
   currentIndex,
   isPlaying,
+  isBuffering = false,
   likedIds,
   onSelectQueueIndex,
   onToggleLike,
@@ -65,6 +67,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
               index={currentIndex}
               isCurrent={true}
               isPlaying={isPlaying}
+              isBuffering={isBuffering}
               isLiked={likedIds.has(currentTrack.id)}
               onPlay={() => onSelectQueueIndex(currentTrack, queue)}
               onToggleLike={() => onToggleLike(currentTrack.id)}

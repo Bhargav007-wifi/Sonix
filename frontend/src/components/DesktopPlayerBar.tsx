@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Heart,
   ListMusic,
+  Loader2,
   Maximize2,
   Pause,
   Play,
@@ -20,6 +21,7 @@ import { SeekBar } from './SeekBar';
 interface DesktopPlayerBarProps {
   currentTrack: Track | null;
   isPlaying: boolean;
+  isBuffering?: boolean;
   currentTime: number;
   duration: number;
   shuffle: boolean;
@@ -43,6 +45,7 @@ interface DesktopPlayerBarProps {
 export const DesktopPlayerBar: React.FC<DesktopPlayerBarProps> = ({
   currentTrack,
   isPlaying,
+  isBuffering = false,
   currentTime,
   duration,
   shuffle,
@@ -139,9 +142,11 @@ export const DesktopPlayerBar: React.FC<DesktopPlayerBarProps> = ({
             type="button"
             onClick={onTogglePlay}
             className="w-10 h-10 flex items-center justify-center rounded-full bg-white text-zinc-950 hover:scale-[1.04] active:scale-95 transition-transform cursor-pointer shadow-md"
-            aria-label={isPlaying ? 'Pause' : 'Play'}
+            aria-label={isBuffering ? 'Loading audio' : isPlaying ? 'Pause' : 'Play'}
           >
-            {isPlaying ? (
+            {isBuffering ? (
+              <Loader2 className="w-[18px] h-[18px] animate-spin text-zinc-950" />
+            ) : isPlaying ? (
               <Pause className="w-[18px] h-[18px] fill-current" />
             ) : (
               <Play className="w-[18px] h-[18px] fill-current translate-x-[1px]" />

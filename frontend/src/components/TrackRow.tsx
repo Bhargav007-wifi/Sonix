@@ -1,5 +1,5 @@
 import React from 'react';
-import { Heart, ListPlus, Pause, Play, Trash2 } from 'lucide-react';
+import { Heart, ListPlus, Loader2, Pause, Play, Trash2 } from 'lucide-react';
 import type { Track } from '../types/music';
 import { formatTime } from '../utils/format';
 import { CoverArt } from './CoverArt';
@@ -9,6 +9,7 @@ interface TrackRowProps {
   index: number;
   isCurrent: boolean;
   isPlaying: boolean;
+  isBuffering?: boolean;
   isLiked: boolean;
   onPlay: () => void;
   onToggleLike: () => void;
@@ -21,6 +22,7 @@ export const TrackRow: React.FC<TrackRowProps> = ({
   index,
   isCurrent,
   isPlaying,
+  isBuffering = false,
   isLiked,
   onPlay,
   onToggleLike,
@@ -66,7 +68,9 @@ export const TrackRow: React.FC<TrackRowProps> = ({
           />
           {isCurrent && (
             <div className="absolute inset-0 bg-black/50 flex items-center justify-center">
-              {isPlaying ? (
+              {isBuffering ? (
+                <Loader2 className="w-4 h-4 text-rose-400 animate-spin" />
+              ) : isPlaying ? (
                 <Pause className="w-4 h-4 text-rose-400 fill-current" />
               ) : (
                 <Play className="w-4 h-4 text-white fill-current translate-x-[1px]" />

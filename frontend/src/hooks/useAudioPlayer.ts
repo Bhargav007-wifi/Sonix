@@ -33,6 +33,7 @@ export function useAudioPlayer(initialTracks: Track[]) {
   const [queue, setQueue] = useState<Track[]>(initialTracks);
   const [currentIndex, setCurrentIndex] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [isBuffering, setIsBuffering] = useState<boolean>(false);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(initialTracks[0]?.duration ?? 214);
   const [shuffle, setShuffle] = useState<boolean>(false);
@@ -146,6 +147,9 @@ export function useAudioPlayer(initialTracks: Track[]) {
       currentTimeRef.current = 0;
 
       if (autoPlay) {
+        if (!isSynth) {
+          setIsBuffering(true);
+        }
         audio
           .play()
           .then(() => {
@@ -155,10 +159,12 @@ export function useAudioPlayer(initialTracks: Track[]) {
           })
           .catch(() => {
             setIsPlaying(false);
+            setIsBuffering(false);
           });
       } else {
         audio.pause();
         setIsPlaying(false);
+        setIsBuffering(false);
       }
     },
     [updateMediaSessionPosition]
@@ -275,9 +281,11 @@ export function useAudioPlayer(initialTracks: Track[]) {
       }
       audio.pause();
       setIsPlaying(false);
+      setIsBuffering(false);
     } else {
       const src = getPlayableAudioSrc(track);
-      if (isLoadedTrackIdRef.current !== track.id || !audio.src) {
+      const needsLoad = isLoadedTrackIdRef.current !== track.id || !audio.src;
+      if (needsLoad) {
         audio.src = src;
         audio.loop = isSynth;
         isLoadedTrackIdRef.current = track.id;
@@ -285,6 +293,9 @@ export function useAudioPlayer(initialTracks: Track[]) {
       if (isSynth && currentTimeRef.current >= durationRef.current - 0.25) {
         synthBaseTimeRef.current = 0;
         setCurrentTime(0);
+      }
+      if (!isSynth && (needsLoad || audio.readyState < 3)) {
+        setIsBuffering(true);
       }
       audio
         .play()
@@ -295,6 +306,7 @@ export function useAudioPlayer(initialTracks: Track[]) {
         })
         .catch(() => {
           setIsPlaying(false);
+          setIsBuffering(false);
         });
     }
   }, [updateMediaSessionPosition]);
@@ -439,18 +451,52 @@ export function useAudioPlayer(initialTracks: Track[]) {
         synthBaseTimeRef.current = Math.min(durationRef.current, synthBaseTimeRef.current + elapsed);
       }
       setIsPlaying(false);
+      setIsBuffering(false);
+    };
+
+    const handleLoadStart = () => {
+      if (!audio.paused || isPlayingRef.current) {
+        setIsBuffering(true);
+      }
+    };
+
+    const handleWaiting = () => {
+      setIsBuffering(true);
+    };
+
+    const handlePlaying = () => {
+      setIsBuffering(false);
+    };
+
+    const handleCanPlay = () => {
+      setIsBuffering(false);
+    };
+
+    const handleError = () => {
+      setIsBuffering(false);
+      setIsPlaying(false);
     };
 
     audio.addEventListener('loadedmetadata', handleLoadedMetadata);
     audio.addEventListener('ended', handleEnded);
     audio.addEventListener('play', handleNativePlay);
     audio.addEventListener('pause', handleNativePause);
+    audio.addEventListener('loadstart', handleLoadStart);
+    audio.addEventListener('waiting', handleWaiting);
+    audio.addEventListener('playing', handlePlaying);
+    audio.addEventListener('canplay', handleCanPlay);
+    audio.addEventListener('error', handleError);
 
     return () => {
       audio.removeEventListener('loadedmetadata', handleLoadedMetadata);
       audio.removeEventListener('ended', handleEnded);
       audio.removeEventListener('play', handleNativePlay);
       audio.removeEventListener('pause', handleNativePause);
+      audio.removeEventListener('loadstart', handleLoadStart);
+      audio.removeEventListener('waiting', handleWaiting);
+      audio.removeEventListener('playing', handlePlaying);
+      audio.removeEventListener('canplay', handleCanPlay);
+      audio.removeEventListener('error', handleError);
     };
   }, [playNext, updateMediaSessionPosition]);
 
@@ -630,6 +676,7 @@ export function useAudioPlayer(initialTracks: Track[]) {
     currentIndex,
     currentTrack,
     isPlaying,
+    isBuffering,
     currentTime,
     duration,
     shuffle,

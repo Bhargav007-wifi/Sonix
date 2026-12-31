@@ -239,6 +239,7 @@ export default function App() {
                 onChangeFilter={setLibraryFilter}
                 currentTrackId={player.currentTrack?.id ?? null}
                 isPlaying={player.isPlaying}
+                isBuffering={player.isBuffering}
                 likedIds={player.likedIds}
                 onPlayTrack={player.playTrack}
                 onPlayShuffleAll={handleShuffleAll}
@@ -253,6 +254,7 @@ export default function App() {
                 allTracks={libraryTracks}
                 currentTrackId={player.currentTrack?.id ?? null}
                 isPlaying={player.isPlaying}
+                isBuffering={player.isBuffering}
                 likedIds={player.likedIds}
                 onPlayTrack={player.playTrack}
                 onToggleLike={player.toggleLike}
@@ -265,6 +267,7 @@ export default function App() {
                 queue={player.queue}
                 currentIndex={player.currentIndex}
                 isPlaying={player.isPlaying}
+                isBuffering={player.isBuffering}
                 likedIds={player.likedIds}
                 onSelectQueueIndex={player.playTrack}
                 onToggleLike={player.toggleLike}
@@ -280,6 +283,7 @@ export default function App() {
       <DesktopPlayerBar
         currentTrack={player.currentTrack}
         isPlaying={player.isPlaying}
+        isBuffering={player.isBuffering}
         currentTime={player.currentTime}
         duration={player.duration}
         shuffle={player.shuffle}
@@ -306,6 +310,7 @@ export default function App() {
         onSelectTab={setActiveTab}
         currentTrack={player.currentTrack}
         isPlaying={player.isPlaying}
+        isBuffering={player.isBuffering}
         currentTime={player.currentTime}
         duration={player.duration}
         onTogglePlay={player.togglePlay}
@@ -319,6 +324,7 @@ export default function App() {
         onClose={() => setNowPlayingOpen(false)}
         track={player.currentTrack}
         isPlaying={player.isPlaying}
+        isBuffering={player.isBuffering}
         currentTime={player.currentTime}
         duration={player.duration}
         shuffle={player.shuffle}
