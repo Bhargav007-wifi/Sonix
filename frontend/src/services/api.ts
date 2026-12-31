@@ -118,7 +118,7 @@ interface RawRemoteTrack {
 
 function resolveRemoteUrl(baseUrl: string, maybeRelative?: string): string {
   if (!maybeRelative) return INITIAL_CATALOG[0].coverUrl;
-  if (/^(https?:|blob:|data:|\/src\/)/i.test(maybeRelative)) {
+  if (/^(https?:|blob:|data:|\/src\/)/i.test(maybeRelative) || maybeRelative.includes('/src/assets/')) {
     return maybeRelative;
   }
   return `${baseUrl}${maybeRelative.startsWith('/') ? '' : '/'}${maybeRelative}`;

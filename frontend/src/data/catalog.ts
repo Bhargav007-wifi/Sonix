@@ -1,12 +1,14 @@
 import type { Track } from '../types/music';
 
+const BASE = import.meta.env.BASE_URL || '/';
+
 const ART = {
-  nocturneGlass: '/src/assets/images/album_nocturne_glass_1798641152740.jpg',
-  velvetStatic: '/src/assets/images/album_velvet_static_1798641156563.jpg',
-  analogHorizon: '/src/assets/images/album_analog_horizon_1798641155757.jpg',
-  carbonEcho: '/src/assets/images/album_carbon_echo_1798641154305.jpg',
-  midnightVinyl: '/src/assets/images/album_midnight_vinyl_1798641154830.jpg',
-  solsticeDrift: '/src/assets/images/album_solstice_drift_1798641155365.jpg',
+  nocturneGlass: `${BASE}src/assets/images/album_nocturne_glass_1798641152740.jpg`,
+  velvetStatic: `${BASE}src/assets/images/album_velvet_static_1798641156563.jpg`,
+  analogHorizon: `${BASE}src/assets/images/album_analog_horizon_1798641155757.jpg`,
+  carbonEcho: `${BASE}src/assets/images/album_carbon_echo_1798641154305.jpg`,
+  midnightVinyl: `${BASE}src/assets/images/album_midnight_vinyl_1798641154830.jpg`,
+  solsticeDrift: `${BASE}src/assets/images/album_solstice_drift_1798641155365.jpg`,
 } as const;
 
 export const INITIAL_CATALOG: Track[] = [
