@@ -8,5 +8,13 @@
   "server": {
     "androidScheme": "http",
     "cleartext": true
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "native",
+      "style": "DEFAULT",
+      "hidden": false,
+      "initialViewportFitValueHint": "cover"
+    }
   }
 }
