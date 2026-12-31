@@ -1,4 +1,4 @@
-﻿// Mobile-only bridge: routes /api/* and /audio/* to your cloud server + fixes Android/iOS safe-area overlap
+﻿// Mobile-only bridge: routes all desktop/relative backend calls to Render + fixes safe-area overlap
 (function initSonixMobileBridge() {
   if (typeof window === "undefined" || (window as any).__sonixMobileBridge) return;
   (window as any).__sonixMobileBridge = true;
@@ -14,22 +14,36 @@
 
   const getServer = () => (localStorage.getItem(SERVER_KEY) || DEFAULT_SERVER).replace(/\/+$/, "");
 
-  const rewriteUrl = (url: string) => {
+  const rewriteUrl = (raw: string): string => {
     const base = getServer();
-    if (!base || !url) return url;
-    const origin = window.location.origin;
-    const rel = url.startsWith(origin + "/") ? url.slice(origin.length) : url;
-    if (/^\/(api|audio|stream|search|health|library)\b/.test(rel)) {
-      return base + rel;
+    if (!base || !raw) return raw;
+    const url = String(raw);
+
+    // 1. Catch hardcoded desktop URLs (http://127.0.0.1:8765/..., http://localhost:8765/..., or Capacitor origin)
+    const localMatch = url.match(/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/.*)$/i);
+    if (localMatch) {
+      const path = localMatch[3];
+      if (/^\/(api|audio|stream|search|health|library)\b/i.test(path)) {
+        return base + path;
+      }
     }
+
+    // 2. Catch relative backend paths (/api/..., /audio/...)
+    if (/^\/(api|audio|stream|search|health|library)\b/i.test(url)) {
+      return base + url;
+    }
+
     return url;
   };
 
-  // Rewrite fetch() calls (handles both relative paths and full Capacitor origin URLs)
+  // Rewrite fetch() calls (string, URL, and Request)
   const origFetch = window.fetch.bind(window);
   window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
     if (typeof input === "string") {
       return origFetch(rewriteUrl(input), init);
+    }
+    if (input instanceof URL) {
+      return origFetch(rewriteUrl(input.toString()), init);
     }
     if (input instanceof Request) {
       const next = rewriteUrl(input.url);
@@ -37,6 +51,15 @@
     }
     return origFetch(input, init);
   };
+
+  // Rewrite XMLHttpRequest (in case any library uses XHR instead of fetch)
+  try {
+    const origOpen = XMLHttpRequest.prototype.open;
+    (XMLHttpRequest.prototype as any).open = function (method: string, url: string | URL, ...rest: any[]) {
+      const next = rewriteUrl(typeof url === "string" ? url : url.toString());
+      return origOpen.call(this, method, next, ...(rest as [any, any, any]));
+    };
+  } catch {}
 
   // Rewrite <audio> src assignments
   try {
@@ -50,7 +73,12 @@
     }
   } catch {}
 
-  // Safe-area CSS: pushes top floating pills & header cleanly below the status bar/notch
+  // Wake up Render automatically when the app opens
+  try {
+    origFetch(getServer() + "/health").catch(() => {});
+  } catch {}
+
+  // Safe-area CSS: keeps top floating pills cleanly below the status bar
   const style = document.createElement("style");
   style.id = "sonix-mobile-safe-area";
   style.textContent = `
@@ -79,7 +107,6 @@
   `;
   document.head.appendChild(style);
 
-  // Tag the floating Theme pill so it moves down with Server & Playlists
   const tagTopPills = () => {
     document.querySelectorAll("button").forEach((el) => {
       if (el.id === "sonix-srv-btn" || el.id === "sonix-pl-btn") return;
@@ -91,7 +118,6 @@
     });
   };
 
-  // Mobile-only Server button (fallback if you ever change servers later)
   const btn = document.createElement("button");
   btn.id = "sonix-srv-btn";
   btn.textContent = "⚙️ Server";
