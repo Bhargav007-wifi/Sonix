@@ -1,5 +1,6 @@
 ﻿import asyncio
 import os
+import subprocess
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -27,34 +28,45 @@ STREAM_CACHE: Dict[str, Tuple[float, str, Dict[str, str], str]] = {}
 SEARCH_TTL = 600
 STREAM_TTL = 900
 
-# Optional cookies support via Render env var YT_COOKIES (Netscape format)
 COOKIE_FILE: Optional[str] = None
 _env_cookies = os.environ.get("YT_COOKIES", "").strip()
 if _env_cookies:
-    _tf = tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8")
-    _tf.write(_env_cookies)
+    if "\\n" in _env_cookies and "\n" not in _env_cookies:
+        _env_cookies = _env_cookies.replace("\\n", "\n")
+    _tf = tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8", newline="\n")
+    _tf.write(_env_cookies.replace("\r\n", "\n"))
     _tf.close()
     COOKIE_FILE = _tf.name
 
-CLIENT_STRATEGIES = [
-    ("android_vr", {"youtube": {"player_client": ["android_vr"]}}),
-    ("ios", {"youtube": {"player_client": ["ios"]}}),
-    ("tv", {"youtube": {"player_client": ["tv"]}}),
-    ("mweb", {"youtube": {"player_client": ["mweb"]}}),
-    ("web", {"youtube": {"player_client": ["web"]}}),
+# (label, extractor_args, use_cookies)
+CLIENT_STRATEGIES: List[Tuple[str, Optional[Dict[str, Any]], bool]] = [
+    ("default", None, True),
+    ("tv", {"youtube": {"player_client": ["tv"]}}, True),
+    ("mweb", {"youtube": {"player_client": ["mweb"]}}, True),
+    ("web_creator", {"youtube": {"player_client": ["web_creator"]}}, True),
+    ("android_vr_anon", {"youtube": {"player_client": ["android_vr"]}}, False),
 ]
 
+DIRECT_AUDIO_FMT = (
+    "bestaudio[protocol^=http][protocol!=m3u8_native][ext=m4a]/"
+    "bestaudio[protocol^=http][protocol!=m3u8_native][ext=mp4]/"
+    "bestaudio[protocol^=http][protocol!=m3u8_native][ext=webm]/"
+    "bestaudio[protocol^=http][protocol!=m3u8_native]/"
+    "best[protocol^=http][protocol!=m3u8_native]/"
+    "bestaudio/best"
+)
 
-def _base_ydl_opts(extra_args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+
+def _base_ydl_opts(extra_args: Optional[Dict[str, Any]] = None, use_cookies: bool = True) -> Dict[str, Any]:
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        "js_runtimes": {"node": {}},
-        "socket_timeout": 15,
+        "socket_timeout": 20,
+        "remote_components": ["ejs:github"],
     }
-    if COOKIE_FILE:
+    if use_cookies and COOKIE_FILE:
         opts["cookiefile"] = COOKIE_FILE
     if extra_args:
         opts["extractor_args"] = extra_args
@@ -65,9 +77,9 @@ def _extract_audio_sync(video_id: str) -> Tuple[str, Dict[str, str], str, str]:
     url = f"https://www.youtube.com/watch?v={video_id}"
     errors: List[str] = []
 
-    for label, extractor_args in CLIENT_STRATEGIES:
-        opts = _base_ydl_opts(extractor_args)
-        opts["format"] = "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[ext=webm]/bestaudio/best"
+    for label, extractor_args, use_cookies in CLIENT_STRATEGIES:
+        opts = _base_ydl_opts(extractor_args, use_cookies=use_cookies)
+        opts["format"] = DIRECT_AUDIO_FMT
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
@@ -78,11 +90,24 @@ def _extract_audio_sync(video_id: str) -> Tuple[str, Dict[str, str], str, str]:
             stream_url = info.get("url")
             headers = dict(info.get("http_headers") or {})
             ext = (info.get("ext") or "m4a").lower()
+            proto = (info.get("protocol") or "").lower()
 
-            if not stream_url:
-                fmts = [f for f in (info.get("formats") or []) if f.get("url") and f.get("acodec") != "none"]
+            if not stream_url or "m3u8" in proto:
+                fmts = [
+                    f for f in (info.get("formats") or [])
+                    if f.get("url")
+                    and f.get("acodec") not in (None, "none")
+                    and "m3u8" not in (f.get("protocol") or "").lower()
+                ]
                 if fmts:
-                    fmts.sort(key=lambda f: (f.get("ext") in ("m4a", "mp4"), f.get("abr") or 0), reverse=True)
+                    fmts.sort(
+                        key=lambda f: (
+                            f.get("vcodec") in (None, "none"),
+                            f.get("ext") in ("m4a", "mp4"),
+                            f.get("abr") or f.get("tbr") or 0,
+                        ),
+                        reverse=True,
+                    )
                     best = fmts[0]
                     stream_url = best["url"]
                     headers = dict(best.get("http_headers") or headers)
@@ -211,7 +236,7 @@ async def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1,
         return {"tracks": cached[1], "cached": True}
 
     def _do_search() -> List[Dict[str, Any]]:
-        ydl_opts = _base_ydl_opts()
+        ydl_opts = _base_ydl_opts(use_cookies=False)
         ydl_opts["extract_flat"] = True
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
@@ -239,10 +264,28 @@ async def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1,
 @app.get("/api/debug/{video_id}")
 async def debug_stream(video_id: str):
     try:
-        stream_url, _, mime, label = await asyncio.to_thread(_extract_audio_sync, video_id)
-        return {"ok": True, "client": label, "mime": mime, "url_prefix": stream_url[:90]}
+        deno_ver = subprocess.check_output(["deno", "--version"], text=True, timeout=5).splitlines()[0]
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        deno_ver = f"missing ({exc})"
+    try:
+        stream_url, _, mime, label = await asyncio.to_thread(_extract_audio_sync, video_id)
+        return {
+            "ok": True,
+            "deno": deno_ver,
+            "yt_dlp": yt_dlp.version.__version__,
+            "cookies": bool(COOKIE_FILE),
+            "client": label,
+            "mime": mime,
+            "url_prefix": stream_url[:90],
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "deno": deno_ver,
+            "yt_dlp": yt_dlp.version.__version__,
+            "cookies": bool(COOKIE_FILE),
+            "error": str(exc),
+        }
 
 
 @app.get("/audio/{video_id}")
