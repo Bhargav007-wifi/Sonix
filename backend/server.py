@@ -1,89 +1,191 @@
-﻿import os
+﻿import asyncio
+import os
+import tempfile
 import time
-import requests
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
 import yt_dlp
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 app = FastAPI(title="Sonix Cloud API")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type"],
 )
 
-SEARCH_CACHE: dict[str, list[dict]] = {}
-STREAM_CACHE: dict[str, tuple[str, float]] = {}
-STREAM_TTL = 3600
-CLIENT_STRATEGIES = [None, ["web_safari"], ["tv"], ["web_embedded"]]
+SEARCH_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+STREAM_CACHE: Dict[str, Tuple[float, str, Dict[str, str], str]] = {}
+SEARCH_TTL = 600
+STREAM_TTL = 900
 
-def extract_url(video_id: str, clients: list[str] | None = None) -> str | None:
-    ydl_opts = {
+# Optional cookies support via Render env var YT_COOKIES (Netscape format)
+COOKIE_FILE: Optional[str] = None
+_env_cookies = os.environ.get("YT_COOKIES", "").strip()
+if _env_cookies:
+    _tf = tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8")
+    _tf.write(_env_cookies)
+    _tf.close()
+    COOKIE_FILE = _tf.name
+
+CLIENT_STRATEGIES = [
+    ("android_vr", {"youtube": {"player_client": ["android_vr"]}}),
+    ("ios", {"youtube": {"player_client": ["ios"]}}),
+    ("tv", {"youtube": {"player_client": ["tv"]}}),
+    ("mweb", {"youtube": {"player_client": ["mweb"]}}),
+    ("web", {"youtube": {"player_client": ["web"]}}),
+]
+
+
+def _base_ydl_opts(extra_args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
-        "format": "bestaudio[ext=m4a]/bestaudio",
         "noplaylist": True,
         "skip_download": True,
+        "js_runtimes": {"node": {}},
+        "socket_timeout": 15,
     }
-    if clients:
-        ydl_opts["extractor_args"] = {"youtube": {"player_client": clients}}
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-        url = info.get("url")
-        if not url and info.get("requested_formats"):
-            url = info["requested_formats"][0].get("url")
-        return url
-    except Exception:
-        return None
+    if COOKIE_FILE:
+        opts["cookiefile"] = COOKIE_FILE
+    if extra_args:
+        opts["extractor_args"] = extra_args
+    return opts
 
-def open_upstream(video_id: str, req_headers: dict) -> requests.Response:
+
+def _extract_audio_sync(video_id: str) -> Tuple[str, Dict[str, str], str, str]:
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    errors: List[str] = []
+
+    for label, extractor_args in CLIENT_STRATEGIES:
+        opts = _base_ydl_opts(extractor_args)
+        opts["format"] = "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[ext=webm]/bestaudio/best"
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if not info:
+                errors.append(f"{label}: empty info")
+                continue
+
+            stream_url = info.get("url")
+            headers = dict(info.get("http_headers") or {})
+            ext = (info.get("ext") or "m4a").lower()
+
+            if not stream_url:
+                fmts = [f for f in (info.get("formats") or []) if f.get("url") and f.get("acodec") != "none"]
+                if fmts:
+                    fmts.sort(key=lambda f: (f.get("ext") in ("m4a", "mp4"), f.get("abr") or 0), reverse=True)
+                    best = fmts[0]
+                    stream_url = best["url"]
+                    headers = dict(best.get("http_headers") or headers)
+                    ext = (best.get("ext") or "m4a").lower()
+
+            if stream_url:
+                mime = {
+                    "m4a": "audio/mp4",
+                    "mp4": "audio/mp4",
+                    "webm": "audio/webm",
+                    "ogg": "audio/ogg",
+                    "mp3": "audio/mpeg",
+                }.get(ext, "audio/mp4")
+                return stream_url, headers, mime, label
+            errors.append(f"{label}: no audio url")
+        except Exception as exc:
+            errors.append(f"{label}: {str(exc)[:180]}")
+
+    raise RuntimeError(" | ".join(errors))
+
+
+async def resolve_audio(video_id: str, force_refresh: bool = False) -> Tuple[str, Dict[str, str], str]:
     now = time.time()
     cached = STREAM_CACHE.get(video_id)
-    if cached and (now - cached[1]) < STREAM_TTL:
-        resp = requests.get(cached[0], headers=req_headers, stream=True, timeout=20)
-        if resp.status_code in (200, 206):
-            return resp
-        resp.close()
-        STREAM_CACHE.pop(video_id, None)
+    if cached and not force_refresh and (now - cached[0]) < STREAM_TTL:
+        return cached[1], cached[2], cached[3]
 
-    for clients in CLIENT_STRATEGIES:
-        url = extract_url(video_id, clients)
-        if not url:
-            continue
-        resp = requests.get(url, headers=req_headers, stream=True, timeout=20)
-        if resp.status_code in (200, 206):
-            STREAM_CACHE[video_id] = (url, time.time())
-            return resp
-        resp.close()
-    raise HTTPException(status_code=502, detail="Upstream audio stream failed")
+    stream_url, headers, mime, _label = await asyncio.to_thread(_extract_audio_sync, video_id)
+    STREAM_CACHE[video_id] = (now, stream_url, headers, mime)
+    return stream_url, headers, mime
 
-def proxy_audio(video_id: str, request: Request) -> StreamingResponse:
-    headers = {"User-Agent": "Mozilla/5.0"}
-    if "range" in request.headers:
-        headers["Range"] = request.headers["range"]
-    upstream = open_upstream(video_id, headers)
-    resp_headers = {"Accept-Ranges": "bytes", "Access-Control-Allow-Origin": "*"}
-    for h in ("Content-Length", "Content-Range", "Content-Type"):
-        if h in upstream.headers:
-            resp_headers[h] = upstream.headers[h]
 
-    def iter_chunks():
+async def _close_upstream(resp: httpx.Response, client: httpx.AsyncClient) -> None:
+    try:
+        await resp.aclose()
+    finally:
+        await client.aclose()
+
+
+async def proxy_audio(video_id: str, request: Request) -> StreamingResponse:
+    last_err = "unknown error"
+
+    for attempt in range(2):
         try:
-            for chunk in upstream.iter_content(chunk_size=65536):
-                if chunk:
-                    yield chunk
-        finally:
-            upstream.close()
+            stream_url, ydl_headers, default_mime = await resolve_audio(video_id, force_refresh=(attempt == 1))
+        except Exception as exc:
+            last_err = f"extract failed: {exc}"
+            break
 
-    return StreamingResponse(
-        iter_chunks(),
-        status_code=upstream.status_code,
-        headers=resp_headers,
-        media_type=upstream.headers.get("Content-Type", "audio/mp4"),
-    )
+        upstream_headers = {
+            "User-Agent": ydl_headers.get(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ),
+            "Accept": "*/*",
+            "Accept-Encoding": "identity",
+        }
+        if ydl_headers.get("Referer"):
+            upstream_headers["Referer"] = ydl_headers["Referer"]
+        if request.headers.get("range"):
+            upstream_headers["Range"] = request.headers["range"]
+
+        client = httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(25.0, read=60.0))
+        try:
+            req = client.build_request("GET", stream_url, headers=upstream_headers)
+            resp = await client.send(req, stream=True)
+        except Exception as exc:
+            await client.aclose()
+            last_err = f"upstream connect failed: {exc}"
+            STREAM_CACHE.pop(video_id, None)
+            continue
+
+        if resp.status_code >= 400:
+            code = resp.status_code
+            await _close_upstream(resp, client)
+            last_err = f"upstream HTTP {code}"
+            STREAM_CACHE.pop(video_id, None)
+            continue
+
+        out_headers: Dict[str, str] = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, Content-Type",
+        }
+        for h in ("content-length", "content-range"):
+            if h in resp.headers:
+                out_headers[h.title()] = resp.headers[h]
+
+        content_type = resp.headers.get("content-type", default_mime)
+        if not content_type.startswith("audio/") and not content_type.startswith("video/"):
+            content_type = default_mime
+
+        return StreamingResponse(
+            resp.aiter_bytes(chunk_size=65536),
+            status_code=resp.status_code,
+            headers=out_headers,
+            media_type=content_type,
+            background=BackgroundTask(_close_upstream, resp, client),
+        )
+
+    raise HTTPException(status_code=502, detail=f"Upstream audio stream failed: {last_err}")
+
 
 @app.get("/")
 @app.get("/health")
@@ -91,48 +193,71 @@ def proxy_audio(video_id: str, request: Request) -> StreamingResponse:
 def health():
     return {"ok": True, "app": "Sonix Cloud API"}
 
+
 @app.get("/library")
 @app.get("/api/library")
 @app.get("/api/tracks")
-def empty_library():
+def library():
     return {"tracks": []}
+
 
 @app.get("/search")
 @app.get("/api/search")
-def search(q: str, limit: int = 8):
-    key = f"{q.strip().lower()}::{limit}"
-    if key in SEARCH_CACHE:
-        return {"tracks": SEARCH_CACHE[key], "cached": True}
-    ydl_opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
-    entries = info.get("entries") or []
-    tracks = []
-    for item in entries:
-        if not item:
-            continue
-        thumbs = item.get("thumbnails") or []
-        cover = thumbs[-1].get("url", "") if thumbs else (item.get("thumbnail") or "")
-        tracks.append({
-            "id": item.get("id"),
-            "title": item.get("title"),
-            "artist": item.get("uploader") or item.get("channel") or "Unknown",
-            "duration": item.get("duration") or 0,
-            "cover": cover,
-        })
-    SEARCH_CACHE[key] = tracks
+async def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1, le=30)):
+    key = f"{q.strip().lower()}:{limit}"
+    now = time.time()
+    cached = SEARCH_CACHE.get(key)
+    if cached and (now - cached[0]) < SEARCH_TTL:
+        return {"tracks": cached[1], "cached": True}
+
+    def _do_search() -> List[Dict[str, Any]]:
+        ydl_opts = _base_ydl_opts()
+        ydl_opts["extract_flat"] = True
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
+        entries = (info or {}).get("entries") or []
+        tracks: List[Dict[str, Any]] = []
+        for item in entries:
+            if not item or not item.get("id"):
+                continue
+            thumbs = item.get("thumbnails") or []
+            cover = thumbs[-1].get("url", "") if thumbs else (item.get("thumbnail") or "")
+            tracks.append({
+                "id": item.get("id"),
+                "title": item.get("title") or "Untitled",
+                "artist": item.get("uploader") or item.get("channel") or "Unknown",
+                "duration": item.get("duration") or 0,
+                "cover": cover,
+            })
+        return tracks
+
+    tracks = await asyncio.to_thread(_do_search)
+    SEARCH_CACHE[key] = (now, tracks)
     return {"tracks": tracks, "cached": False}
 
+
+@app.get("/api/debug/{video_id}")
+async def debug_stream(video_id: str):
+    try:
+        stream_url, _, mime, label = await asyncio.to_thread(_extract_audio_sync, video_id)
+        return {"ok": True, "client": label, "mime": mime, "url_prefix": stream_url[:90]}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 @app.get("/audio/{video_id}")
-def audio_endpoint(video_id: str, request: Request):
-    return proxy_audio(video_id, request)
+async def audio_endpoint(video_id: str, request: Request):
+    return await proxy_audio(video_id, request)
+
 
 @app.get("/stream/{video_id}")
 @app.get("/api/stream/{video_id}")
-def stream_endpoint(video_id: str, request: Request):
+async def stream_endpoint(video_id: str, request: Request):
     accept = request.headers.get("accept", "")
     if "application/json" in accept and "range" not in request.headers:
-        base = str(request.base_url).rstrip("/")
+        proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+        base = f"{proto}://{host}".rstrip("/")
         audio_url = f"{base}/audio/{video_id}"
         return {"url": audio_url, "streamUrl": audio_url, "audioUrl": audio_url}
-    return proxy_audio(video_id, request)
+    return await proxy_audio(video_id, request)
