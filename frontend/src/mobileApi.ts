@@ -20,7 +20,7 @@
     if (!base || !raw) return raw;
     const url = String(raw);
 
-    const localMatch = url.match(/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/.*)$/i);
+    const localMatch = url.match(/^(?:https?|capacitor):\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/.*)$/i);
     if (localMatch && BACKEND_PATH_RE.test(localMatch[3])) {
       return base + localMatch[3];
     }
@@ -102,6 +102,7 @@
       if ((window as any).webkitAudioContext) (window as any).webkitAudioContext = WrappedAC;
       const unlock = () => contexts.forEach((c) => { if (c.state === "suspended") c.resume().catch(() => {}); });
       window.addEventListener("touchstart", unlock, { passive: true });
+      window.addEventListener("touchend", unlock, { passive: true });
       window.addEventListener("click", unlock, { passive: true });
     }
   } catch {}
