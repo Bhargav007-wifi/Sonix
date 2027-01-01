@@ -1048,6 +1048,130 @@ async def _resolve_audius(
     return None
 
 
+async def _resolve_itunes(
+    video_id: str,
+    raw_title: str,
+    raw_artist: str,
+    target_dur: int,
+) -> Optional[Tuple[str, Dict[str, str], str, str]]:
+    """Strict cookie-free Apple/iTunes 256kbps AAC M4A fallback for tracks absent from
+    JioSaavn/Audius and DRM-locked on SoundCloud US (e.g. underground DistroKid releases)."""
+    client = HTTP_CLIENT
+    if client is None or not raw_title:
+        return None
+
+    parsed = _parse_track_metadata(raw_title, raw_artist)
+    song_title = parsed["song_title"]
+    base_title = parsed["base_title"]
+    target_artist = parsed["artist"]
+    first_artist_word = parsed["first_artist_word"]
+    is_music_video = parsed["is_music_video"]
+    req_niche: set = parsed["niche_tags"]
+
+    if not song_title or not target_artist:
+        return None
+
+    norm_song = _norm_text(song_title)
+    queries = list(
+        dict.fromkeys(
+            q.strip()
+            for q in (
+                f"{norm_song} {first_artist_word or target_artist}",
+                f"{norm_song} {target_artist}",
+            )
+            if q.strip()
+        )
+    )
+
+    best_score = 0.0
+    best_url = ""
+    best_title = ""
+
+    for query in queries[:2]:
+        try:
+            resp = await client.get(
+                "https://itunes.apple.com/search",
+                params={"media": "music", "entity": "song", "limit": "10", "term": query},
+                headers={"User-Agent": YT_DESKTOP_UA, "Accept": "application/json"},
+                timeout=6.0,
+            )
+            if resp.status_code != 200:
+                continue
+            items = resp.json().get("results") or []
+        except Exception as exc:
+            logger.warning("iTunes search failed for '%s': %s", query, exc)
+            continue
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            preview_url = str(item.get("previewUrl") or "").strip()
+            if not preview_url.startswith("http"):
+                continue
+
+            ctitle = html_lib.unescape(str(item.get("trackName") or ""))
+            cartist_raw = html_lib.unescape(str(item.get("artistName") or ""))
+            cdur = int(round((item.get("trackTimeMillis") or 0) / 1000.0))
+            cniche = _extract_niche_tags(ctitle)
+
+            if req_niche:
+                if not (req_niche & cniche):
+                    continue
+                if "slowed" in req_niche and "slowed" not in cniche:
+                    continue
+                if "sped_up" in req_niche and "sped_up" not in cniche:
+                    continue
+                if "remix" in req_niche and "remix" not in cniche:
+                    continue
+                if "instrumental" in req_niche and "instrumental" not in cniche:
+                    continue
+            else:
+                if cniche & {"slowed", "reverb", "sped_up", "nightcore", "remix", "instrumental", "cover", "8d", "mashup"}:
+                    continue
+
+            title_sim = max(
+                _string_similarity(song_title, ctitle),
+                _string_similarity(base_title, _strip_modifier_words(ctitle)),
+            )
+            if title_sim < 0.85:
+                continue
+
+            artist_parts = [p.strip() for p in re.split(r"[,&]|\band\b", cartist_raw, flags=re.IGNORECASE) if p.strip()]
+            artist_sim = _artist_match_score(target_artist, artist_parts + [cartist_raw], cartist_raw)
+            if artist_sim < 0.75:
+                continue
+
+            dur_diff = abs(target_dur - cdur) if (target_dur > 0 and cdur > 0) else 0
+            if target_dur > 0 and cdur > 0:
+                if dur_diff <= 15:
+                    pass
+                elif is_music_video and dur_diff <= 75 and title_sim >= 0.92 and artist_sim >= 0.90:
+                    pass
+                else:
+                    continue
+
+            score = (title_sim * 0.55) + (artist_sim * 0.45) - (min(dur_diff, 30) * 0.002)
+            if score > best_score:
+                best_score = score
+                best_url = preview_url
+                best_title = f"{ctitle} - {cartist_raw}"
+
+        if best_url and best_score >= 0.92:
+            break
+
+    if not best_url:
+        return None
+
+    try:
+        probe = await client.head(best_url, headers={"User-Agent": YT_DESKTOP_UA}, timeout=5.0)
+        if probe.status_code in (200, 206):
+            logger.info("Resolved %s via itunes:aac-m4a (score=%.2f, matched='%s')", video_id, best_score, best_title)
+            return best_url, {"User-Agent": YT_DESKTOP_UA}, "audio/mp4", "itunes:aac-m4a"
+    except Exception:
+        pass
+    return None
+
+
 def _base_ydl_opts(
     extra_args: Optional[Dict[str, Any]] = None,
     use_cookies: bool = True,
@@ -1120,6 +1244,7 @@ def _pick_best_direct_format(info: Dict[str, Any]) -> Tuple[Optional[str], Dict[
 def _extract_youtube_sync(video_id: str) -> Tuple[str, Dict[str, str], str, str]:
     url = f"https://www.youtube.com/watch?v={video_id}"
     errors: List[str] = []
+    anon_bot_failures = 0
     cookie_bot_failures = 0
 
     strategies: List[Tuple[str, Optional[Dict[str, Any]], bool]] = list(ANON_STRATEGIES)
@@ -1127,6 +1252,8 @@ def _extract_youtube_sync(video_id: str) -> Tuple[str, Dict[str, str], str, str]
         strategies.extend(COOKIE_STRATEGIES)
 
     for label, extractor_args, use_cookies in strategies:
+        if not use_cookies and anon_bot_failures >= 2:
+            continue
         if use_cookies and cookie_bot_failures >= 2:
             continue
 
@@ -1147,8 +1274,11 @@ def _extract_youtube_sync(video_id: str) -> Tuple[str, Dict[str, str], str, str]
             errors.append(f"{label}: no audio url")
         except Exception as exc:
             err_msg = str(exc).strip()
-            if use_cookies and _is_auth_or_bot_error(err_msg):
-                cookie_bot_failures += 1
+            if _is_auth_or_bot_error(err_msg):
+                if use_cookies:
+                    cookie_bot_failures += 1
+                else:
+                    anon_bot_failures += 1
             stderr_tail = " ; ".join(cap.messages[-2:]) if cap.messages else ""
             logger.warning("yt-dlp %s failed for %s: %s %s", label, video_id, err_msg[:220], stderr_tail[:220])
             errors.append(f"{label}: {err_msg[:180]}")
@@ -1204,14 +1334,22 @@ async def _do_resolve(
         except Exception as exc:
             yt_err = str(exc)[:220]
 
-    # 5. Last-resort fallback: if SoundCloud has an exact artist+title Go+ track when YouTube is blocked
+    # 5. Last-resort cookie-free fallbacks when YouTube is bot-gated and SoundCloud is Go+ DRM:
+    #    5a. Apple/iTunes 256kbps AAC M4A (strict title+artist+duration, zero DRM/geo issues)
+    itunes = await _resolve_itunes(video_id, raw_title, raw_artist, target_dur)
+    if itunes is not None:
+        stream_target, headers, mime, resolver = itunes
+        STREAM_CACHE[video_id] = (time.time(), stream_target, headers, mime, resolver)
+        return stream_target, headers, mime, resolver
+
+    #    5b. SoundCloud exact-match preview (works in non-Go+ regions)
     sc_prev = await _resolve_soundcloud(video_id, raw_title, raw_artist, target_dur, allow_exact_preview=True)
     if sc_prev is not None:
         stream_target, headers, mime, resolver = sc_prev
         STREAM_CACHE[video_id] = (time.time(), stream_target, headers, mime, resolver)
         return stream_target, headers, mime, resolver
 
-    raise RuntimeError(f"All resolvers failed (JioSaavn miss, SoundCloud miss, Audius miss, YouTube: {yt_err})")
+    raise RuntimeError(f"All resolvers failed (JioSaavn miss, SoundCloud miss, Audius miss, iTunes miss, YouTube: {yt_err})")
 
 
 async def resolve_audio(
@@ -1666,7 +1804,9 @@ async def proxy_audio(
                 out_headers[h.title()] = resp.headers[h]
 
         raw_ct = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-        if raw_ct.startswith("audio/"):
+        if raw_ct in ("audio/x-m4p", "audio/x-m4a", "audio/m4a"):
+            content_type = "audio/mp4"
+        elif raw_ct.startswith("audio/"):
             content_type = raw_ct
         elif raw_ct == "video/mp4" and default_mime == "audio/mp4":
             content_type = "audio/mp4"
