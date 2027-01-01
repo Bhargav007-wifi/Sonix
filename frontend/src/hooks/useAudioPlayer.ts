@@ -545,12 +545,14 @@ export function useAudioPlayer(initialTracks: Track[]) {
           return;
         }
 
-        const isCookiesExpired =
+        const isResolverFailure =
+          detail.includes('All resolvers failed') ||
+          detail.includes('extract failed') ||
           detail.includes('YT_COOKIES_EXPIRED') ||
           /sign in to confirm|not a bot|please sign in/i.test(detail);
 
         const isTransient =
-          !isCookiesExpired && (status === 0 || status === 502 || status === 503 || status === 504 || status === 200 || status === 206);
+          !isResolverFailure && (status === 0 || status === 502 || status === 503 || status === 504 || status === 200 || status === 206);
 
         if (isTransient && retryCountRef.current < 2) {
           retryCountRef.current += 1;
@@ -578,8 +580,8 @@ export function useAudioPlayer(initialTracks: Track[]) {
         setIsPlaying(false);
         desiredPlayRef.current = false;
 
-        if (isCookiesExpired) {
-          emitAudioError('This niche track is temporarily unavailable from YouTube. Try another version.');
+        if (isResolverFailure) {
+          emitAudioError('Track unavailable across JioSaavn, SoundCloud & YouTube. Try another version.');
         } else if (detail) {
           emitAudioError(`Playback failed (${status || 'error'}): ${detail.slice(0, 110)}`);
         } else {
