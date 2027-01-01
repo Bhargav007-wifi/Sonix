@@ -17,6 +17,7 @@
     "@capacitor/ios": "^9.2.1",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
+    "capacitor-discord-rpc": "file:./plugins/capacitor-discord-rpc",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",

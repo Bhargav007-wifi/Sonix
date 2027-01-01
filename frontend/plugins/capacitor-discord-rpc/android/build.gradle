@@ -1,0 +1,67 @@
+ext {
+    androidxAppCompatVersion = project.hasProperty('androidxAppCompatVersion') ? rootProject.ext.androidxAppCompatVersion : '1.8.0'
+}
+
+apply plugin: 'com.android.library'
+
+def discordAarFile = file('libs/discord_partner_sdk.aar')
+def hasDiscordSdk = discordAarFile.exists() && discordAarFile.length() > 100000
+
+android {
+    namespace = "com.sonix.discordrpc"
+    compileSdk = project.hasProperty('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 37
+
+    defaultConfig {
+        minSdkVersion project.hasProperty('minSdkVersion') ? rootProject.ext.minSdkVersion : 26
+        versionCode 1
+        versionName "1.0"
+        buildConfigField "boolean", "DISCORD_SDK_ENABLED", hasDiscordSdk ? "true" : "false"
+        buildConfigField "long", "DISCORD_APPLICATION_ID", "1588593039516106956L"
+
+        if (hasDiscordSdk) {
+            externalNativeBuild {
+                cmake {
+                    cppFlags "-std=c++17"
+                    arguments "-DANDROID_STL=c++_shared"
+                }
+            }
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+        prefab = hasDiscordSdk
+    }
+
+    if (hasDiscordSdk) {
+        externalNativeBuild {
+            cmake {
+                path "src/main/cpp/CMakeLists.txt"
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+}
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+dependencies {
+    implementation project(':capacitor-android')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    if (hasDiscordSdk) {
+        implementation files('libs/discord_partner_sdk.aar')
+    }
+}

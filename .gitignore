@@ -1,4 +1,6 @@
-
 frontend/android/
 frontend/ios/
-
+**/discord_partner_sdk.aar
+**/discord_partner_sdk_krisp.aar
+*.aar
+backend/__pycache__/

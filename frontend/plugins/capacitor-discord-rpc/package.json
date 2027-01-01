@@ -1,0 +1,17 @@
+{
+  "name": "capacitor-discord-rpc",
+  "version": "1.0.0",
+  "description": "Local Capacitor plugin for Sonix Android Discord Social SDK unauthenticated Rich Presence",
+  "main": "index.js",
+  "module": "index.js",
+  "types": "index.d.ts",
+  "type": "module",
+  "capacitor": {
+    "android": {
+      "src": "android"
+    }
+  },
+  "peerDependencies": {
+    "@capacitor/core": ">=7.0.0"
+  }
+}

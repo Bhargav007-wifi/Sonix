@@ -33,10 +33,52 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Download Discord Social SDK AAR (Private Repo)
+        env:
+          DISCORD_SDK_TOKEN: ${{ secrets.DISCORD_SDK_TOKEN }}
+        run: |
+          AAR_DEST="frontend/plugins/capacitor-discord-rpc/android/libs/discord_partner_sdk.aar"
+          mkdir -p "$(dirname "$AAR_DEST")"
+          if [ -z "$DISCORD_SDK_TOKEN" ]; then
+            echo "DISCORD_SDK_TOKEN not set; building APK with Discord Social SDK disabled cleanly."
+            exit 0
+          fi
+
+          HTTP_CODE=$(curl -sSL -w "%{http_code}" \
+            -H "Authorization: Bearer ${DISCORD_SDK_TOKEN}" \
+            -H "Accept: application/vnd.github.raw" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -o "$AAR_DEST" \
+            "https://api.github.com/repos/Bhargav007-wifi/sonix-discord-sdk/contents/discord_partner_sdk.aar" || echo "000")
+
+          if [ "$HTTP_CODE" != "200" ] || ! unzip -tq "$AAR_DEST" >/dev/null 2>&1; then
+            rm -f "$AAR_DEST"
+            TMP_SDK="$(mktemp -d)"
+            git clone --depth 1 "https://x-access-token:${DISCORD_SDK_TOKEN}@github.com/Bhargav007-wifi/sonix-discord-sdk.git" "$TMP_SDK" >/dev/null 2>&1 || true
+            FOUND_AAR="$(find "$TMP_SDK" -name 'discord_partner_sdk.aar' -type f | head -n 1)"
+            if [ -n "$FOUND_AAR" ] && unzip -tq "$FOUND_AAR" >/dev/null 2>&1; then
+              cp "$FOUND_AAR" "$AAR_DEST"
+            fi
+            rm -rf "$TMP_SDK"
+          fi
+
+          if [ -f "$AAR_DEST" ] && unzip -tq "$AAR_DEST" >/dev/null 2>&1; then
+            echo "Verified discord_partner_sdk.aar ($(wc -c < "$AAR_DEST") bytes)"
+          else
+            rm -f "$AAR_DEST"
+            echo "::warning::Could not fetch valid discord_partner_sdk.aar; continuing with DISCORD_SDK_ENABLED=false"
+          fi
+
       - name: Build Frontend & Sync Capacitor Android
         working-directory: frontend
         run: |
           npm ci --legacy-peer-deps
+          AAR_SRC="plugins/capacitor-discord-rpc/android/libs/discord_partner_sdk.aar"
+          AAR_NM="node_modules/capacitor-discord-rpc/android/libs/discord_partner_sdk.aar"
+          if [ -f "$AAR_SRC" ] && [ ! -L "node_modules/capacitor-discord-rpc" ]; then
+            mkdir -p "$(dirname "$AAR_NM")"
+            cp "$AAR_SRC" "$AAR_NM"
+          fi
           npm run build
           if [ ! -d "android" ]; then
             npx cap add android
