@@ -230,17 +230,25 @@ def _parse_track_metadata(raw_title: str, raw_artist: str) -> Dict[str, Any]:
     artist_from_title = False
     is_bollywood_format = False
 
-    # Split "Artist - Song" (or Bollywood "Song - Movie | Cast | Singers")
+    # Split "Artist - Song" (or "Song - Artist" if uploader matches right side, or Bollywood "Song - Movie | Cast | Singers")
     for sep in (" - ", " – ", " — "):
         if sep in cleaned_title:
             left, right = cleaned_title.split(sep, 1)
             left, right = left.strip(), right.strip()
             if left and right:
+                norm_left = _norm_text(left)
+                norm_right = _norm_text(right)
+                norm_up = _norm_text(cleaned_uploader)
                 if is_indian_label or len(pipe_segments) >= 2:
                     # Bollywood official upload: "Kesariya - Brahmāstra | Ranbir Kapoor | Pritam | Arijit Singh"
                     song_title = left
                     parsed_artist = ""
                     is_bollywood_format = True
+                elif norm_up and not GENERIC_CHANNEL_RE.search(cleaned_uploader) and (norm_right == norm_up or norm_up in norm_right) and norm_left != norm_up:
+                    # "Song - Artist" format where right side matches uploader ("Blinding Lights - The Weeknd" by "The Weeknd")
+                    song_title = left
+                    parsed_artist = right
+                    artist_from_title = True
                 else:
                     # Standard Western/indie YouTube format: "Thekidszn - Impulsive (Lyrics)"
                     parsed_artist = left
@@ -382,6 +390,108 @@ async def _get_track_meta(
     return raw_title, raw_artist, target_dur
 
 
+async def _fetch_saavn_candidates(client: httpx.AsyncClient, query: str) -> List[Dict[str, Any]]:
+    """Fetch normalized JioSaavn candidates from Mumbai-region mirror first (un-geo-filtered full catalog),
+    falling back to direct jiosaavn.com/api.php if the mirror is unavailable."""
+    normalized: List[Dict[str, Any]] = []
+
+    # Source A: Mumbai-region JioSaavn JSON API (returns full Western + Indian 320kbps catalog from Render US)
+    try:
+        resp = await client.get(
+            "https://jiosavan-api-with-playlist.vercel.app/api/search/songs",
+            params={"query": query, "limit": "12"},
+            headers={"User-Agent": YT_DESKTOP_UA, "Accept": "application/json"},
+            timeout=6.0,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            for item in (data.get("data") or {}).get("results") or []:
+                if not isinstance(item, dict):
+                    continue
+                dl_list = item.get("downloadUrl") or []
+                urls: List[str] = []
+                # Prefer highest quality (320kbps -> 160kbps -> 96kbps)
+                for dl in reversed(dl_list):
+                    if isinstance(dl, dict) and dl.get("url"):
+                        u = str(dl["url"])
+                        if u.startswith("http"):
+                            urls.append(u)
+                if not urls:
+                    continue
+                artists_obj = item.get("artists") or {}
+                artist_names: List[str] = []
+                for key in ("primary", "featured", "all"):
+                    for a in artists_obj.get(key) or []:
+                        if isinstance(a, dict) and a.get("name"):
+                            artist_names.append(str(a["name"]))
+                normalized.append({
+                    "title": html_lib.unescape(str(item.get("name") or "")),
+                    "artist_names": list(dict.fromkeys(artist_names)),
+                    "all_artist_str": " ".join(artist_names),
+                    "duration": int(item.get("duration") or 0),
+                    "urls": list(dict.fromkeys(urls)),
+                })
+    except Exception as exc:
+        logger.warning("JioSaavn mirror search failed for '%s': %s", query, exc)
+
+    if normalized:
+        return normalized
+
+    # Source B: Direct jiosaavn.com/api.php + DES-ECB decryption
+    if _DES_CIPHER is None:
+        return []
+    try:
+        resp = await client.get(
+            "https://www.jiosaavn.com/api.php",
+            params={
+                "__call": "search.getResults",
+                "_format": "json",
+                "_marker": "0",
+                "api_version": "4",
+                "ctx": "web6dot0",
+                "p": "1",
+                "n": "12",
+                "q": query,
+            },
+            headers={"User-Agent": YT_DESKTOP_UA, "Accept": "application/json"},
+            timeout=6.0,
+        )
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+    except Exception as exc:
+        logger.warning("Direct JioSaavn search failed for '%s': %s", query, exc)
+        return []
+
+    for item in payload.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        more = item.get("more_info") or {}
+        enc_url = str(more.get("encrypted_media_url") or "")
+        if not enc_url:
+            continue
+        is_320 = str(more.get("320kbps", "")).lower() == "true"
+        urls = _decrypt_saavn_urls(enc_url, is_320)
+        if not urls:
+            continue
+        artist_names = []
+        artist_map = more.get("artistMap") or {}
+        for key in ("primary_artists", "featured_artists", "artists"):
+            for a in artist_map.get(key) or []:
+                if isinstance(a, dict) and a.get("name"):
+                    artist_names.append(str(a["name"]))
+        all_artist_str = " ".join(artist_names + [str(item.get("subtitle") or ""), str(more.get("music") or "")])
+        normalized.append({
+            "title": html_lib.unescape(str(item.get("title") or "")),
+            "artist_names": list(dict.fromkeys(artist_names)),
+            "all_artist_str": all_artist_str,
+            "duration": int(more.get("duration") or 0),
+            "urls": urls,
+        })
+
+    return normalized
+
+
 async def _resolve_jiosaavn(
     video_id: str,
     raw_title: str,
@@ -394,7 +504,7 @@ async def _resolve_jiosaavn(
     3. Duration within +-12s (or +-75s only for explicit Official Music Videos with >=0.92 title & >=0.90 artist)
     """
     client = HTTP_CLIENT
-    if client is None or _DES_CIPHER is None or not raw_title:
+    if client is None or not raw_title:
         return None
 
     parsed = _parse_track_metadata(raw_title, raw_artist)
@@ -409,14 +519,12 @@ async def _resolve_jiosaavn(
     if not song_title:
         return None
 
-    # Build clean JioSaavn queries (never pollute query with random reupload channel when artist was parsed from title)
     queries: List[str] = []
     if target_artist:
         queries.append(f"{song_title} {target_artist}")
         if base_title.lower() != song_title.lower():
             queries.append(f"{base_title} {target_artist}")
     elif is_bollywood and parsed["pipe_hints"]:
-        # Include first 4 words of pipe hints (movie/singer) for Bollywood titles
         hint_words = " ".join(parsed["pipe_hints"].split()[:5])
         queries.append(f"{song_title} {hint_words}")
         queries.append(song_title)
@@ -425,46 +533,17 @@ async def _resolve_jiosaavn(
     queries = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
 
     best_score = 0.0
-    best_item: Optional[Dict[str, Any]] = None
+    best_cand: Optional[Dict[str, Any]] = None
 
     for query in queries[:2]:
-        try:
-            resp = await client.get(
-                "https://www.jiosaavn.com/api.php",
-                params={
-                    "__call": "search.getResults",
-                    "_format": "json",
-                    "_marker": "0",
-                    "api_version": "4",
-                    "ctx": "web6dot0",
-                    "p": "1",
-                    "n": "12",
-                    "q": query,
-                },
-                headers={"User-Agent": YT_DESKTOP_UA, "Accept": "application/json"},
-                timeout=6.0,
-            )
-            if resp.status_code != 200:
-                continue
-            payload = resp.json()
-        except Exception as exc:
-            logger.warning("JioSaavn search failed for '%s': %s", query, exc)
-            continue
-
-        for item in payload.get("results") or []:
-            if not isinstance(item, dict):
-                continue
-            more = item.get("more_info") or {}
-            if not more.get("encrypted_media_url"):
-                continue
-
-            cand_title_raw = html_lib.unescape(str(item.get("title") or ""))
+        candidates_list = await _fetch_saavn_candidates(client, query)
+        for cand in candidates_list:
+            cand_title_raw = cand["title"]
             cand_title_no_from = re.sub(r"\s*\(From\s+[^)]+\)", "", cand_title_raw, flags=re.IGNORECASE).strip()
             cand_niche = _extract_niche_tags(cand_title_no_from)
 
             # Gate 0: Strict modifier/niche parity
             if req_niche:
-                # Require at least all primary requested modifiers (slowed/reverb/remix/sped_up/instrumental/acoustic/nightcore)
                 if not (req_niche & cand_niche):
                     continue
                 if "slowed" in req_niche and "slowed" not in cand_niche:
@@ -476,10 +555,9 @@ async def _resolve_jiosaavn(
                 if "instrumental" in req_niche and "instrumental" not in cand_niche:
                     continue
             else:
-                # Original track requested -> hard reject remixes/slowed/karaoke/covers/piano/instrumental
                 if cand_niche & {"slowed", "reverb", "sped_up", "nightcore", "remix", "instrumental", "8d", "mashup", "cover"}:
                     continue
-                if re.search(r"\b(?:tribute|lullaby|ringtone|piano|guitar|lo-?fi|karaoke)\b", cand_title_raw, re.IGNORECASE):
+                if re.search(r"\b(?:tribute|lullaby|ringtone|piano|guitar|lo-?fi|karaoke|ambient)\b", cand_title_raw, re.IGNORECASE):
                     continue
 
             # Gate 1: Strict Title Match (>= 0.85)
@@ -492,18 +570,11 @@ async def _resolve_jiosaavn(
                 continue
 
             # Gate 2: Strict Artist Match (>= 0.75) — NEVER match on title alone!
-            artist_names: List[str] = []
-            artist_map = more.get("artistMap") or {}
-            for key in ("primary_artists", "featured_artists", "artists"):
-                for a in artist_map.get(key) or []:
-                    if isinstance(a, dict) and a.get("name"):
-                        artist_names.append(str(a["name"]))
-            all_artist_str = " ".join(artist_names + [str(item.get("subtitle") or ""), str(more.get("music") or "")])
+            artist_names: List[str] = cand["artist_names"]
+            all_artist_str: str = cand["all_artist_str"]
 
             artist_sim = 0.0
             if is_bollywood and not target_artist:
-                # For Bollywood label uploads ("Kesariya - Brahmāstra | Pritam | Arijit Singh"),
-                # require at least one primary artist's full name from JioSaavn to appear in the YouTube title!
                 for aname in artist_names:
                     na = _norm_text(aname)
                     if len(na) >= 4 and na in norm_raw_context:
@@ -516,7 +587,7 @@ async def _resolve_jiosaavn(
                 continue
 
             # Gate 3: Strict Duration Match (+-12s; allow up to +-75s ONLY for explicit Official Music Videos with >=0.92 title & >=0.90 artist)
-            cand_dur = int(more.get("duration") or 0)
+            cand_dur = int(cand["duration"] or 0)
             dur_diff = abs(target_dur - cand_dur) if (target_dur > 0 and cand_dur > 0) else 0
             if target_dur > 0 and cand_dur > 0:
                 if dur_diff <= 12:
@@ -529,20 +600,16 @@ async def _resolve_jiosaavn(
             score = (title_sim * 0.55) + (artist_sim * 0.45) - (min(dur_diff, 30) * 0.002)
             if score > best_score:
                 best_score = score
-                best_item = item
+                best_cand = cand
 
-        if best_item and best_score >= 0.92:
+        if best_cand and best_score >= 0.92:
             break
 
-    if not best_item:
+    if not best_cand:
         logger.info("JioSaavn strict reject for %s (title='%s', artist='%s', dur=%ds)", video_id, song_title, target_artist, target_dur)
         return None
 
-    more = best_item.get("more_info") or {}
-    is_320 = str(more.get("320kbps", "")).lower() == "true"
-    candidates = _decrypt_saavn_urls(str(more.get("encrypted_media_url") or ""), is_320)
-
-    for cand_url in candidates:
+    for cand_url in best_cand["urls"]:
         try:
             probe = await client.head(cand_url, headers={"User-Agent": YT_DESKTOP_UA}, timeout=5.0)
             if probe.status_code in (200, 206):
@@ -552,8 +619,8 @@ async def _resolve_jiosaavn(
                     video_id,
                     quality,
                     best_score,
-                    html_lib.unescape(str(best_item.get("title") or "")),
-                    more.get("duration"),
+                    best_cand["title"],
+                    best_cand["duration"],
                 )
                 return cand_url, {"User-Agent": YT_DESKTOP_UA}, "audio/mp4", f"jiosaavn:{quality}"
         except Exception:
