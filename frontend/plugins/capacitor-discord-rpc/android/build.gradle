@@ -6,6 +6,26 @@ apply plugin: 'com.android.library'
 
 def discordAarFile = file('libs/discord_partner_sdk.aar')
 def hasDiscordSdk = discordAarFile.exists() && discordAarFile.length() > 100000
+def localMavenDir = layout.buildDirectory.dir("local-maven").get().asFile
+
+if (hasDiscordSdk) {
+    def artifactDir = new File(localMavenDir, "com/discord/discord_partner_sdk/1.11.0")
+    artifactDir.mkdirs()
+    def stagedAar = new File(artifactDir, "discord_partner_sdk-1.11.0.aar")
+    if (!stagedAar.exists() || stagedAar.length() != discordAarFile.length()) {
+        stagedAar.bytes = discordAarFile.bytes
+    }
+    def stagedPom = new File(artifactDir, "discord_partner_sdk-1.11.0.pom")
+    stagedPom.text = """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.discord</groupId>
+  <artifactId>discord_partner_sdk</artifactId>
+  <version>1.11.0</version>
+  <packaging>aar</packaging>
+</project>
+"""
+}
 
 android {
     namespace = "com.sonix.discordrpc"
@@ -56,12 +76,23 @@ android {
 repositories {
     google()
     mavenCentral()
+    if (hasDiscordSdk) {
+        maven { url = uri(localMavenDir) }
+    }
+}
+
+if (hasDiscordSdk) {
+    rootProject.allprojects { proj ->
+        proj.repositories {
+            maven { url = uri(localMavenDir) }
+        }
+    }
 }
 
 dependencies {
     implementation project(':capacitor-android')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     if (hasDiscordSdk) {
-        implementation files('libs/discord_partner_sdk.aar')
+        api 'com.discord:discord_partner_sdk:1.11.0'
     }
 }
