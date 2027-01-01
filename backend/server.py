@@ -1053,12 +1053,12 @@ async def _resolve_itunes(
     raw_title: str,
     raw_artist: str,
     target_dur: int,
-) -> Optional[Tuple[str, Dict[str, str], str, str]]:
+) -> Tuple[Optional[Tuple[str, Dict[str, str], str, str]], str]:
     """Strict cookie-free Apple/iTunes 256kbps AAC M4A fallback for tracks absent from
     JioSaavn/Audius and DRM-locked on SoundCloud US (e.g. underground DistroKid releases)."""
     client = HTTP_CLIENT
     if client is None or not raw_title:
-        return None
+        return None, "no_client_or_title"
 
     parsed = _parse_track_metadata(raw_title, raw_artist)
     song_title = parsed["song_title"]
@@ -1069,7 +1069,7 @@ async def _resolve_itunes(
     req_niche: set = parsed["niche_tags"]
 
     if not song_title or not target_artist:
-        return None
+        return None, f"no_meta(t={song_title!r},a={target_artist!r})"
 
     norm_song = _norm_text(song_title)
     queries = list(
@@ -1086,20 +1086,24 @@ async def _resolve_itunes(
     best_score = 0.0
     best_url = ""
     best_title = ""
+    diag_parts: List[str] = []
 
     for query in queries[:2]:
         try:
             resp = await client.get(
                 "https://itunes.apple.com/search",
-                params={"media": "music", "entity": "song", "limit": "10", "term": query},
-                headers={"User-Agent": YT_DESKTOP_UA, "Accept": "application/json"},
-                timeout=6.0,
+                params={"media": "music", "entity": "song", "country": "US", "limit": "10", "term": query},
+                headers={"User-Agent": YT_DESKTOP_UA, "Accept": "*/*"},
+                timeout=8.0,
             )
             if resp.status_code != 200:
+                diag_parts.append(f"http_{resp.status_code}")
                 continue
             items = resp.json().get("results") or []
+            diag_parts.append(f"n={len(items)}")
         except Exception as exc:
             logger.warning("iTunes search failed for '%s': %s", query, exc)
+            diag_parts.append(f"err={str(exc)[:60]}")
             continue
 
         for item in items:
@@ -1160,16 +1164,130 @@ async def _resolve_itunes(
             break
 
     if not best_url:
-        return None
+        return None, ",".join(diag_parts) or "no_match"
 
-    try:
-        probe = await client.head(best_url, headers={"User-Agent": YT_DESKTOP_UA}, timeout=5.0)
-        if probe.status_code in (200, 206):
-            logger.info("Resolved %s via itunes:aac-m4a (score=%.2f, matched='%s')", video_id, best_score, best_title)
-            return best_url, {"User-Agent": YT_DESKTOP_UA}, "audio/mp4", "itunes:aac-m4a"
-    except Exception:
-        pass
-    return None
+    logger.info("Resolved %s via itunes:aac-m4a (score=%.2f, matched='%s')", video_id, best_score, best_title)
+    return (best_url, {"User-Agent": YT_DESKTOP_UA}, "audio/mp4", "itunes:aac-m4a"), "ok"
+
+
+async def _resolve_deezer(
+    video_id: str,
+    raw_title: str,
+    raw_artist: str,
+    target_dur: int,
+) -> Tuple[Optional[Tuple[str, Dict[str, str], str, str]], str]:
+    """Strict cookie-free Deezer fallback (US-region Render egress has full Deezer catalog)."""
+    client = HTTP_CLIENT
+    if client is None or not raw_title:
+        return None, "no_client_or_title"
+
+    parsed = _parse_track_metadata(raw_title, raw_artist)
+    song_title = parsed["song_title"]
+    base_title = parsed["base_title"]
+    target_artist = parsed["artist"]
+    first_artist_word = parsed["first_artist_word"]
+    is_music_video = parsed["is_music_video"]
+    req_niche: set = parsed["niche_tags"]
+
+    if not song_title or not target_artist:
+        return None, "no_meta"
+
+    queries = list(
+        dict.fromkeys(
+            q.strip()
+            for q in (
+                f"{song_title} {first_artist_word or target_artist}",
+                f"{_norm_text(song_title)} {first_artist_word or target_artist}",
+            )
+            if q.strip()
+        )
+    )
+
+    best_score = 0.0
+    best_url = ""
+    best_title = ""
+    diag_parts: List[str] = []
+
+    for query in queries[:2]:
+        try:
+            resp = await client.get(
+                "https://api.deezer.com/search",
+                params={"q": query, "limit": "10"},
+                headers={"User-Agent": YT_DESKTOP_UA, "Accept": "application/json"},
+                timeout=6.0,
+            )
+            if resp.status_code != 200:
+                diag_parts.append(f"http_{resp.status_code}")
+                continue
+            items = resp.json().get("data") or []
+            diag_parts.append(f"n={len(items)}")
+        except Exception as exc:
+            diag_parts.append(f"err={str(exc)[:60]}")
+            continue
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            preview_url = str(item.get("preview") or "").strip()
+            if not preview_url.startswith("http"):
+                continue
+
+            ctitle = html_lib.unescape(str(item.get("title") or ""))
+            cartist_obj = item.get("artist") or {}
+            cartist_raw = html_lib.unescape(str(cartist_obj.get("name") or ""))
+            cdur = int(item.get("duration") or 0)
+            cniche = _extract_niche_tags(ctitle)
+
+            if req_niche:
+                if not (req_niche & cniche):
+                    continue
+                if "slowed" in req_niche and "slowed" not in cniche:
+                    continue
+                if "sped_up" in req_niche and "sped_up" not in cniche:
+                    continue
+                if "remix" in req_niche and "remix" not in cniche:
+                    continue
+                if "instrumental" in req_niche and "instrumental" not in cniche:
+                    continue
+            else:
+                if cniche & {"slowed", "reverb", "sped_up", "nightcore", "remix", "instrumental", "cover", "8d", "mashup"}:
+                    continue
+
+            title_sim = max(
+                _string_similarity(song_title, ctitle),
+                _string_similarity(base_title, _strip_modifier_words(ctitle)),
+            )
+            if title_sim < 0.85:
+                continue
+
+            artist_parts = [p.strip() for p in re.split(r"[,&]|\band\b", cartist_raw, flags=re.IGNORECASE) if p.strip()]
+            artist_sim = _artist_match_score(target_artist, artist_parts + [cartist_raw], cartist_raw)
+            if artist_sim < 0.75:
+                continue
+
+            dur_diff = abs(target_dur - cdur) if (target_dur > 0 and cdur > 0) else 0
+            if target_dur > 0 and cdur > 0:
+                if dur_diff <= 15:
+                    pass
+                elif is_music_video and dur_diff <= 75 and title_sim >= 0.92 and artist_sim >= 0.90:
+                    pass
+                else:
+                    continue
+
+            score = (title_sim * 0.55) + (artist_sim * 0.45) - (min(dur_diff, 30) * 0.002)
+            if score > best_score:
+                best_score = score
+                best_url = preview_url
+                best_title = f"{ctitle} - {cartist_raw}"
+
+        if best_url and best_score >= 0.92:
+            break
+
+    if not best_url:
+        return None, ",".join(diag_parts) or "no_match"
+
+    logger.info("Resolved %s via deezer:mp3 (score=%.2f, matched='%s')", video_id, best_score, best_title)
+    return (best_url, {"User-Agent": YT_DESKTOP_UA}, "audio/mpeg", "deezer:mp3"), "ok"
 
 
 def _base_ydl_opts(
@@ -1336,20 +1454,30 @@ async def _do_resolve(
 
     # 5. Last-resort cookie-free fallbacks when YouTube is bot-gated and SoundCloud is Go+ DRM:
     #    5a. Apple/iTunes 256kbps AAC M4A (strict title+artist+duration, zero DRM/geo issues)
-    itunes = await _resolve_itunes(video_id, raw_title, raw_artist, target_dur)
+    itunes, itunes_diag = await _resolve_itunes(video_id, raw_title, raw_artist, target_dur)
     if itunes is not None:
         stream_target, headers, mime, resolver = itunes
         STREAM_CACHE[video_id] = (time.time(), stream_target, headers, mime, resolver)
         return stream_target, headers, mime, resolver
 
-    #    5b. SoundCloud exact-match preview (works in non-Go+ regions)
+    #    5b. Deezer US-region catalog fallback
+    deezer, deezer_diag = await _resolve_deezer(video_id, raw_title, raw_artist, target_dur)
+    if deezer is not None:
+        stream_target, headers, mime, resolver = deezer
+        STREAM_CACHE[video_id] = (time.time(), stream_target, headers, mime, resolver)
+        return stream_target, headers, mime, resolver
+
+    #    5c. SoundCloud exact-match preview (works in non-Go+ regions)
     sc_prev = await _resolve_soundcloud(video_id, raw_title, raw_artist, target_dur, allow_exact_preview=True)
     if sc_prev is not None:
         stream_target, headers, mime, resolver = sc_prev
         STREAM_CACHE[video_id] = (time.time(), stream_target, headers, mime, resolver)
         return stream_target, headers, mime, resolver
 
-    raise RuntimeError(f"All resolvers failed (JioSaavn miss, SoundCloud miss, Audius miss, iTunes miss, YouTube: {yt_err})")
+    raise RuntimeError(
+        f"All resolvers failed (JioSaavn miss, SoundCloud miss, Audius miss, "
+        f"iTunes:{itunes_diag}, Deezer:{deezer_diag}, YouTube: {yt_err})"
+    )
 
 
 async def resolve_audio(
