@@ -579,7 +579,7 @@ export function useAudioPlayer(initialTracks: Track[]) {
         desiredPlayRef.current = false;
 
         if (isCookiesExpired) {
-          emitAudioError('YouTube blocked the server session — YT_COOKIES on Render needs to be refreshed.');
+          emitAudioError('This niche track is temporarily unavailable from YouTube. Try another version.');
         } else if (detail) {
           emitAudioError(`Playback failed (${status || 'error'}): ${detail.slice(0, 110)}`);
         } else {

@@ -264,7 +264,12 @@
         }
       });
     }
-    activeAudioEl.src = `/api/stream/${track.id}`;
+    const params = new URLSearchParams();
+    if (track.title) params.set("title", track.title);
+    if (track.artist) params.set("artist", track.artist);
+    if (track.duration && track.duration > 0) params.set("duration", String(Math.round(track.duration)));
+    const qs = params.toString();
+    activeAudioEl.src = `/api/stream/${encodeURIComponent(track.id)}${qs ? `?${qs}` : ""}`;
     activeAudioEl.play().catch(() => {});
     renderDrawer();
   };

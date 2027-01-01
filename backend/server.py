@@ -1,8 +1,12 @@
 ﻿import asyncio
+import base64
 from contextlib import asynccontextmanager
+from difflib import SequenceMatcher
+import html as html_lib
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -14,6 +18,11 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
+
+try:
+    from Crypto.Cipher import DES as _DES_CIPHER
+except Exception:
+    _DES_CIPHER = None
 
 logging.basicConfig(level=logging.INFO, format="[Sonix] %(levelname)s %(message)s")
 logger = logging.getLogger("sonix")
@@ -49,16 +58,19 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type", "X-Sonix-Resolver"],
 )
 
+# Caches
 SEARCH_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
-STREAM_CACHE: Dict[str, Tuple[float, str, Dict[str, str], str]] = {}
+TRACK_META_CACHE: Dict[str, Dict[str, Any]] = {}
+# video_id -> (ts, stream_url, headers, mime, resolver)
+STREAM_CACHE: Dict[str, Tuple[float, str, Dict[str, str], str, str]] = {}
 INFLIGHT_RESOLVES: Dict[str, asyncio.Task] = {}
 EXTRACT_SEM = asyncio.Semaphore(1)
 
 SEARCH_TTL = 900
-STREAM_TTL = 3600  # 1 hour max so googlevideo.com signed URLs never go stale
+STREAM_TTL = 3600  # 1 hour max so signed upstream URLs stay fresh
 
 COOKIE_FILE: Optional[str] = None
 _env_cookies = os.environ.get("YT_COOKIES", "").strip()
@@ -70,23 +82,21 @@ if _env_cookies:
     _tf.close()
     COOKIE_FILE = _tf.name
 
-# (label, extractor_args, use_cookies)
-COOKIE_STRATEGIES: List[Tuple[str, Optional[Dict[str, Any]], bool]] = [
-    ("default", None, True),
-    ("tv", {"youtube": {"player_client": ["tv"]}}, True),
-    ("web_safari", {"youtube": {"player_client": ["web_safari"]}}, True),
-    ("mweb", {"youtube": {"player_client": ["mweb"]}}, True),
-    ("web_creator", {"youtube": {"player_client": ["web_creator"]}}, True),
+# Cookie-free PO-token-enabled yt-dlp clients (bgutil server on 127.0.0.1:4416 supplies PO tokens)
+ANON_STRATEGIES: List[Tuple[str, Optional[Dict[str, Any]], bool]] = [
+    ("mweb_pot", {"youtube": {"player_client": ["mweb"]}}, False),
+    ("web_safari_pot", {"youtube": {"player_client": ["web_safari"]}}, False),
+    ("default_pot", None, False),
+    ("android_vr_anon", {"youtube": {"player_client": ["android_vr"]}}, False),
+    ("tv_anon", {"youtube": {"player_client": ["tv"]}}, False),
+    ("web_embedded_anon", {"youtube": {"player_client": ["web_embedded"]}}, False),
 ]
 
-ANON_STRATEGIES: List[Tuple[str, Optional[Dict[str, Any]], bool]] = [
-    ("android_vr_anon", {"youtube": {"player_client": ["android_vr"]}}, False),
-    ("tv_simply_anon", {"youtube": {"player_client": ["tv_simply"]}}, False),
-    ("tv_downgraded_anon", {"youtube": {"player_client": ["tv_downgraded"]}}, False),
-    ("web_embedded_anon", {"youtube": {"player_client": ["web_embedded"]}}, False),
-    ("web_safari_anon", {"youtube": {"player_client": ["web_safari"]}}, False),
-    ("tv_anon", {"youtube": {"player_client": ["tv"]}}, False),
-    ("mweb_anon", {"youtube": {"player_client": ["mweb"]}}, False),
+# Optional cookie-authenticated clients if YT_COOKIES is provided & valid
+COOKIE_STRATEGIES: List[Tuple[str, Optional[Dict[str, Any]], bool]] = [
+    ("default_cookies", None, True),
+    ("tv_cookies", {"youtube": {"player_client": ["tv"]}}, True),
+    ("web_safari_cookies", {"youtube": {"player_client": ["web_safari"]}}, True),
 ]
 
 # Strongly prefer direct non-m3u8 m4a/mp4 (AAC) first so iOS Safari plays reliably
@@ -109,6 +119,39 @@ BOT_CHECK_MARKERS = (
     "cookies are no longer valid",
 )
 
+NICHE_EDIT_KEYWORDS = (
+    "slowed",
+    "reverb",
+    "nightcore",
+    "sped up",
+    "speed up",
+    "8d audio",
+    "bass boosted",
+    "mashup",
+    "type beat",
+    "instrumental",
+    "karaoke",
+    "unreleased",
+    "remix",
+    "lofi flip",
+    "flip",
+    "cover",
+    "live at",
+    "acoustic version",
+    "pitched",
+)
+
+NOISE_BRACKET_RE = re.compile(
+    r"[\(\[\{][^)\]\}]*(?:official|video|audio|lyric|lyrics|visualizer|hd|4k|uhd|mv|m/v|explicit|clean|hq|full song|music video|prod\.?|directed|color coded|sub español|tradução)[^)\]\}]*[\)\]\}]",
+    re.IGNORECASE,
+)
+FEAT_RE = re.compile(r"\b(?:feat\.?|ft\.?|featuring)\b.*$", re.IGNORECASE)
+NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
+GENERIC_CHANNEL_RE = re.compile(
+    r"\b(?:lyrics?|7clouds|syrebralvibes|trap nation|chill nation|proximity|vevo|topic|official|music|records|entertainment|audio|vibes|tv)\b",
+    re.IGNORECASE,
+)
+
 
 class _YdlCaptureLogger:
     def __init__(self) -> None:
@@ -129,6 +172,281 @@ class _YdlCaptureLogger:
 def _is_auth_or_bot_error(text: str) -> bool:
     low = text.lower()
     return any(marker in low for marker in BOT_CHECK_MARKERS)
+
+
+def _norm_text(text: str) -> str:
+    clean = html_lib.unescape(text or "").lower()
+    clean = NON_ALNUM_RE.sub(" ", clean)
+    return " ".join(clean.split())
+
+
+def _clean_yt_metadata(raw_title: str, raw_artist: str) -> Tuple[str, str, bool]:
+    title = html_lib.unescape(raw_title or "").strip()
+    artist = html_lib.unescape(raw_artist or "").strip()
+    is_music_video = bool(re.search(r"\b(?:official\s+)?(?:music\s+)?video\b|\bmv\b|\bm/v\b", title, re.IGNORECASE))
+
+    # Strip trailing "| ..." pipe suffixes (e.g., "| T-Series | Official Video")
+    if "|" in title:
+        title = title.split("|", 1)[0].strip()
+
+    # Clean noise brackets
+    cleaned_title = NOISE_BRACKET_RE.sub(" ", title)
+    cleaned_title = re.sub(r"\s+", " ", cleaned_title).strip(" -–—")
+
+    # Clean "- Topic" / "VEVO" from YouTube uploader names
+    cleaned_artist = re.sub(r"\s*-\s*Topic$", "", artist, flags=re.IGNORECASE).strip()
+    cleaned_artist = re.sub(r"VEVO$", "", cleaned_artist, flags=re.IGNORECASE).strip()
+
+    # If YouTube title is "Artist - Song Title", extract both cleanly
+    for sep in (" - ", " – ", " — "):
+        if sep in cleaned_title:
+            left, right = cleaned_title.split(sep, 1)
+            left, right = left.strip(), right.strip()
+            if left and right:
+                # Prefer parsed artist if uploader is generic (e.g. "7clouds Indie") or matches left side
+                if not cleaned_artist or GENERIC_CHANNEL_RE.search(cleaned_artist) or _norm_text(left) in _norm_text(cleaned_artist) or _norm_text(cleaned_artist) in _norm_text(left):
+                    cleaned_artist = left
+                    cleaned_title = right
+                else:
+                    # Still strip leading artist prefix from title
+                    cleaned_title = right
+                break
+
+    cleaned_title = FEAT_RE.sub("", cleaned_title).strip(" -–—()[]")
+    cleaned_title = re.sub(r"\s+", " ", cleaned_title).strip()
+
+    if GENERIC_CHANNEL_RE.search(cleaned_artist):
+        stripped = GENERIC_CHANNEL_RE.sub("", cleaned_artist).strip(" -–—")
+        cleaned_artist = stripped
+
+    return cleaned_title, cleaned_artist, is_music_video
+
+
+def _token_overlap(a: str, b: str) -> float:
+    ta = set(a.split())
+    tb = set(b.split())
+    if not ta or not tb:
+        return 0.0
+    inter = len(ta & tb)
+    return inter / max(len(ta), len(tb))
+
+
+def _decrypt_saavn_urls(enc_url: str, is_320kbps: bool) -> List[str]:
+    if not enc_url or _DES_CIPHER is None:
+        return []
+    try:
+        cipher = _DES_CIPHER.new(b"38346591", _DES_CIPHER.MODE_ECB)
+        raw = cipher.decrypt(base64.b64decode(enc_url.strip()))
+        pad = raw[-1]
+        if 1 <= pad <= 8 and raw.endswith(bytes([pad]) * pad):
+            raw = raw[:-pad]
+        decoded = raw.decode("utf-8", errors="ignore").strip()
+        if not decoded.startswith("http"):
+            return []
+        decoded = re.sub(r"^https?://[^/]+/", "https://aac.saavncdn.com/", decoded)
+        candidates: List[str] = []
+        if is_320kbps:
+            candidates.append(re.sub(r"_(96|160|320)\.mp4$", "_320.mp4", decoded))
+        candidates.append(re.sub(r"_(96|160|320)\.mp4$", "_160.mp4", decoded))
+        candidates.append(decoded)
+        return list(dict.fromkeys(candidates))
+    except Exception as exc:
+        logger.warning("JioSaavn DES decrypt failed: %s", exc)
+        return []
+
+
+async def _fetch_oembed_meta(video_id: str) -> Tuple[str, str]:
+    client = HTTP_CLIENT
+    if client is None:
+        return "", ""
+    try:
+        resp = await client.get(
+            "https://www.youtube.com/oembed",
+            params={"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"},
+            headers={"User-Agent": YT_DESKTOP_UA},
+            timeout=5.0,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            return str(data.get("title") or ""), str(data.get("author_name") or "")
+    except Exception:
+        pass
+    return "", ""
+
+
+async def _resolve_jiosaavn(
+    video_id: str,
+    title: Optional[str] = None,
+    artist: Optional[str] = None,
+    duration: Optional[int] = None,
+) -> Optional[Tuple[str, Dict[str, str], str, str]]:
+    client = HTTP_CLIENT
+    if client is None or _DES_CIPHER is None:
+        return None
+
+    meta = TRACK_META_CACHE.get(video_id) or {}
+    raw_title = (title or meta.get("title") or "").strip()
+    raw_artist = (artist or meta.get("artist") or "").strip()
+    target_dur = duration if (duration is not None and duration > 0) else int(meta.get("duration") or 0)
+
+    if not raw_title:
+        oe_title, oe_artist = await _fetch_oembed_meta(video_id)
+        if oe_title:
+            raw_title = oe_title
+            if not raw_artist:
+                raw_artist = oe_artist
+            TRACK_META_CACHE[video_id] = {
+                "title": raw_title,
+                "artist": raw_artist,
+                "duration": target_dur,
+            }
+
+    if not raw_title:
+        return None
+
+    clean_title, clean_artist, is_music_video = _clean_yt_metadata(raw_title, raw_artist)
+    if not clean_title:
+        return None
+
+    raw_low = raw_title.lower()
+    requested_niche = [kw for kw in NICHE_EDIT_KEYWORDS if kw in raw_low]
+
+    query = f"{clean_title} {clean_artist}".strip() if clean_artist else clean_title
+    try:
+        resp = await client.get(
+            "https://www.jiosaavn.com/api.php",
+            params={
+                "__call": "search.getResults",
+                "_format": "json",
+                "_marker": "0",
+                "api_version": "4",
+                "ctx": "web6dot0",
+                "p": "1",
+                "n": "8",
+                "q": query,
+            },
+            headers={
+                "User-Agent": YT_DESKTOP_UA,
+                "Accept": "application/json",
+            },
+            timeout=6.0,
+        )
+        if resp.status_code != 200:
+            return None
+        payload = resp.json()
+    except Exception as exc:
+        logger.warning("JioSaavn search failed for '%s': %s", query, exc)
+        return None
+
+    results = payload.get("results") or []
+    if not results:
+        return None
+
+    norm_target_title = _norm_text(clean_title)
+    norm_target_artist = _norm_text(clean_artist)
+
+    best_score = 0.0
+    best_item: Optional[Dict[str, Any]] = None
+
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        more = item.get("more_info") or {}
+        enc_url = more.get("encrypted_media_url")
+        if not enc_url:
+            continue
+
+        cand_title_raw = html_lib.unescape(str(item.get("title") or ""))
+        # Strip "(From ...)" movie tags for fairer title comparison
+        cand_title_clean = re.sub(r"\s*\(From\s+[^)]+\)", "", cand_title_raw, flags=re.IGNORECASE).strip()
+        cand_title_low = cand_title_raw.lower()
+
+        # Respect niche keywords: if user picked a slowed/reverb/remix/instrumental, only match if candidate has it too
+        if requested_niche and not any(kw in cand_title_low for kw in requested_niche):
+            continue
+        # Conversely, if user asked for the original track, avoid matching a remix/lofi/karaoke/instrumental unless requested
+        if not requested_niche and any(kw in cand_title_low for kw in ("karaoke", "instrumental", "8d", "slowed", "sped up", "ringtone")):
+            continue
+
+        norm_cand_title = _norm_text(cand_title_clean)
+        title_seq = SequenceMatcher(None, norm_target_title, norm_cand_title).ratio()
+        title_tok = _token_overlap(norm_target_title, norm_cand_title)
+        title_sim = max(title_seq, title_tok)
+        if norm_target_title and norm_cand_title and (norm_target_title in norm_cand_title or norm_cand_title in norm_target_title):
+            title_sim = max(title_sim, 0.88)
+
+        if title_sim < 0.55:
+            continue
+
+        artist_parts: List[str] = []
+        artist_map = more.get("artistMap") or {}
+        for key in ("primary_artists", "featured_artists", "artists"):
+            for a in artist_map.get(key) or []:
+                if isinstance(a, dict) and a.get("name"):
+                    artist_parts.append(str(a["name"]))
+        if item.get("subtitle"):
+            artist_parts.append(str(item["subtitle"]))
+        if more.get("music"):
+            artist_parts.append(str(more["music"]))
+        norm_cand_artists = _norm_text(" ".join(artist_parts))
+
+        artist_sim = 0.0
+        if norm_target_artist:
+            if norm_target_artist in norm_cand_artists:
+                artist_sim = 1.0
+            else:
+                target_words = [w for w in norm_target_artist.split() if len(w) > 1]
+                if target_words:
+                    hits = sum(1 for w in target_words if w in norm_cand_artists)
+                    artist_sim = hits / len(target_words)
+        else:
+            artist_sim = 0.6  # Neutral when artist couldn't be determined
+
+        cand_dur = int(more.get("duration") or 0)
+        dur_bonus = 0.0
+        if target_dur > 0 and cand_dur > 0:
+            diff = abs(target_dur - cand_dur)
+            if diff <= 15:
+                dur_bonus = 0.22
+            elif diff <= 30:
+                dur_bonus = 0.10
+            elif is_music_video and diff <= 75:
+                dur_bonus = 0.04
+            elif diff > 90:
+                continue
+            else:
+                dur_bonus = -0.18
+
+        score = (title_sim * 0.62) + (artist_sim * 0.38) + dur_bonus
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    if not best_item or best_score < 0.72:
+        logger.info("JioSaavn skipped for %s ('%s' / '%s'): best_score=%.2f", video_id, clean_title, clean_artist, best_score)
+        return None
+
+    more = best_item.get("more_info") or {}
+    is_320 = str(more.get("320kbps", "")).lower() == "true"
+    candidates = _decrypt_saavn_urls(str(more.get("encrypted_media_url") or ""), is_320)
+
+    for cand_url in candidates:
+        try:
+            probe = await client.head(cand_url, headers={"User-Agent": YT_DESKTOP_UA}, timeout=5.0)
+            if probe.status_code in (200, 206):
+                quality = "320kbps" if "_320.mp4" in cand_url else ("160kbps" if "_160.mp4" in cand_url else "96kbps")
+                logger.info(
+                    "Resolved %s via jiosaavn:%s (score=%.2f, matched='%s')",
+                    video_id,
+                    quality,
+                    best_score,
+                    html_lib.unescape(str(best_item.get("title") or "")),
+                )
+                return cand_url, {"User-Agent": YT_DESKTOP_UA}, "audio/mp4", f"jiosaavn:{quality}"
+        except Exception:
+            continue
+
+    return None
 
 
 def _base_ydl_opts(
@@ -162,7 +480,6 @@ def _pick_best_direct_format(info: Dict[str, Any]) -> Tuple[Optional[str], Dict[
     proto = (info.get("protocol") or "").lower()
     acodec = (info.get("acodec") or "").lower()
 
-    # If yt-dlp picked a non-m4a/mp4 or m3u8 stream, check if a direct m4a/mp4 audio format exists
     needs_better = (
         not stream_url
         or "m3u8" in proto
@@ -206,13 +523,13 @@ def _extract_audio_sync(video_id: str) -> Tuple[str, Dict[str, str], str, str]:
     errors: List[str] = []
     cookie_bot_failures = 0
 
-    strategies: List[Tuple[str, Optional[Dict[str, Any]], bool]] = []
+    # Try cookie-free PO-token clients first so expired YT_COOKIES never stalls extraction,
+    # then optionally try cookie-authenticated clients if YT_COOKIES is configured.
+    strategies: List[Tuple[str, Optional[Dict[str, Any]], bool]] = list(ANON_STRATEGIES)
     if COOKIE_FILE:
         strategies.extend(COOKIE_STRATEGIES)
-    strategies.extend(ANON_STRATEGIES)
 
     for label, extractor_args, use_cookies in strategies:
-        # Short-circuit remaining cookie clients if the first two already hit YouTube's bot/login wall
         if use_cookies and cookie_bot_failures >= 2:
             continue
 
@@ -228,8 +545,8 @@ def _extract_audio_sync(video_id: str) -> Tuple[str, Dict[str, str], str, str]:
 
             stream_url, headers, mime = _pick_best_direct_format(info)
             if stream_url:
-                logger.info("Resolved %s via %s (%s)", video_id, label, mime)
-                return stream_url, headers, mime, label
+                logger.info("Resolved %s via yt-dlp:%s (%s)", video_id, label, mime)
+                return stream_url, headers, mime, f"yt-dlp:{label}"
             errors.append(f"{label}: no audio url")
         except Exception as exc:
             err_msg = str(exc).strip()
@@ -239,31 +556,56 @@ def _extract_audio_sync(video_id: str) -> Tuple[str, Dict[str, str], str, str]:
             logger.warning("yt-dlp %s failed for %s: %s %s", label, video_id, err_msg[:220], stderr_tail[:220])
             errors.append(f"{label}: {err_msg[:180]}")
 
-    summary = " | ".join(errors)
-    if COOKIE_FILE and cookie_bot_failures >= 2:
-        raise RuntimeError(f"YT_COOKIES_EXPIRED: YouTube rejected current YT_COOKIES ({summary})")
-    raise RuntimeError(summary)
+    raise RuntimeError(" | ".join(errors))
 
 
-async def _do_resolve(video_id: str) -> Tuple[str, Dict[str, str], str]:
+async def _do_resolve(
+    video_id: str,
+    title: Optional[str] = None,
+    artist: Optional[str] = None,
+    duration: Optional[int] = None,
+) -> Tuple[str, Dict[str, str], str, str]:
+    # 1. Primary: JioSaavn 320kbps M4A (zero cookies, zero bot checks, ~0.3s)
+    saavn = await _resolve_jiosaavn(video_id, title=title, artist=artist, duration=duration)
+    if saavn is not None:
+        stream_url, headers, mime, resolver = saavn
+        STREAM_CACHE[video_id] = (time.time(), stream_url, headers, mime, resolver)
+        return stream_url, headers, mime, resolver
+
+    # 2. Fallback: Cookie-free yt-dlp + bgutil Deno PO token provider (serialized)
     async with EXTRACT_SEM:
-        stream_url, headers, mime, _label = await asyncio.to_thread(_extract_audio_sync, video_id)
-        STREAM_CACHE[video_id] = (time.time(), stream_url, headers, mime)
-        return stream_url, headers, mime
+        stream_url, headers, mime, resolver = await asyncio.to_thread(_extract_audio_sync, video_id)
+        STREAM_CACHE[video_id] = (time.time(), stream_url, headers, mime, resolver)
+        return stream_url, headers, mime, resolver
 
 
-async def resolve_audio(video_id: str, force_refresh: bool = False) -> Tuple[str, Dict[str, str], str]:
+async def resolve_audio(
+    video_id: str,
+    force_refresh: bool = False,
+    title: Optional[str] = None,
+    artist: Optional[str] = None,
+    duration: Optional[int] = None,
+) -> Tuple[str, Dict[str, str], str, str]:
+    # Update metadata cache whenever caller provides fresh title/artist/duration
+    if title or artist:
+        existing = TRACK_META_CACHE.get(video_id) or {}
+        TRACK_META_CACHE[video_id] = {
+            "title": title or existing.get("title") or "",
+            "artist": artist or existing.get("artist") or "",
+            "duration": duration if (duration is not None and duration > 0) else existing.get("duration", 0),
+        }
+
     now = time.time()
     cached = STREAM_CACHE.get(video_id)
     if cached and not force_refresh and (now - cached[0]) < STREAM_TTL:
-        return cached[1], cached[2], cached[3]
+        return cached[1], cached[2], cached[3], cached[4]
 
     if force_refresh:
         STREAM_CACHE.pop(video_id, None)
 
     task = INFLIGHT_RESOLVES.get(video_id)
     if task is None or task.done():
-        task = asyncio.create_task(_do_resolve(video_id))
+        task = asyncio.create_task(_do_resolve(video_id, title=title, artist=artist, duration=duration))
         INFLIGHT_RESOLVES[video_id] = task
 
     try:
@@ -376,13 +718,15 @@ async def _fast_yt_search(q: str, limit: int) -> List[Dict[str, Any]]:
                     if not cover:
                         cover = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
 
-                    results.append({
+                    track = {
                         "id": vid,
                         "title": title,
                         "artist": artist,
                         "duration": duration,
                         "cover": cover,
-                    })
+                    }
+                    results.append(track)
+                    TRACK_META_CACHE[vid] = {"title": title, "artist": artist, "duration": duration}
                 continue
 
             values = list(node.values())
@@ -401,7 +745,13 @@ async def _close_upstream(resp: httpx.Response) -> None:
     await resp.aclose()
 
 
-async def proxy_audio(video_id: str, request: Request) -> StreamingResponse:
+async def proxy_audio(
+    video_id: str,
+    request: Request,
+    title: Optional[str] = None,
+    artist: Optional[str] = None,
+    duration: Optional[int] = None,
+) -> StreamingResponse:
     last_err = "unknown error"
     client = HTTP_CLIENT
     if client is None:
@@ -411,7 +761,13 @@ async def proxy_audio(video_id: str, request: Request) -> StreamingResponse:
 
     for attempt in range(2):
         try:
-            stream_url, ydl_headers, default_mime = await resolve_audio(video_id, force_refresh=(attempt == 1))
+            stream_url, ydl_headers, default_mime, resolver = await resolve_audio(
+                video_id,
+                force_refresh=(attempt == 1),
+                title=title,
+                artist=artist,
+                duration=duration,
+            )
         except Exception as exc:
             last_err = f"extract failed: {exc}"
             break
@@ -435,7 +791,6 @@ async def proxy_audio(video_id: str, request: Request) -> StreamingResponse:
             STREAM_CACHE.pop(video_id, None)
             continue
 
-        # Auto-heal expired/rejected googlevideo.com URLs (403/404/410 or any >=400)
         if resp.status_code >= 400:
             code = resp.status_code
             await _close_upstream(resp)
@@ -448,7 +803,8 @@ async def proxy_audio(video_id: str, request: Request) -> StreamingResponse:
             "Accept-Ranges": "bytes",
             "Cache-Control": "no-store",
             "Access-Control-Allow-Origin": "*",
-            "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, Content-Type",
+            "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, Content-Type, X-Sonix-Resolver",
+            "X-Sonix-Resolver": resolver,
         }
         for h in ("content-length", "content-range"):
             if h in resp.headers:
@@ -501,6 +857,13 @@ async def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1,
     now = time.time()
     cached = SEARCH_CACHE.get(key)
     if cached and (now - cached[0]) < SEARCH_TTL:
+        for t in cached[1]:
+            if t.get("id"):
+                TRACK_META_CACHE[t["id"]] = {
+                    "title": t.get("title") or "",
+                    "artist": t.get("artist") or "",
+                    "duration": t.get("duration") or 0,
+                }
         return {"tracks": cached[1], "cached": True}
 
     tracks = await _fast_yt_search(q, limit)
@@ -517,13 +880,19 @@ async def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1,
                     continue
                 thumbs = item.get("thumbnails") or []
                 cover = thumbs[-1].get("url", "") if thumbs else (item.get("thumbnail") or "")
-                result.append({
+                t = {
                     "id": item.get("id"),
                     "title": item.get("title") or "Untitled",
                     "artist": item.get("uploader") or item.get("channel") or "Unknown",
                     "duration": item.get("duration") or 0,
                     "cover": cover,
-                })
+                }
+                result.append(t)
+                TRACK_META_CACHE[t["id"]] = {
+                    "title": t["title"],
+                    "artist": t["artist"],
+                    "duration": t["duration"],
+                }
             return result
 
         tracks = await asyncio.to_thread(_do_search_fallback)
@@ -535,19 +904,43 @@ async def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1,
 
 
 @app.get("/api/debug/{video_id}")
-async def debug_stream(video_id: str):
+async def debug_stream(
+    video_id: str,
+    title: Optional[str] = Query(None),
+    artist: Optional[str] = Query(None),
+    duration: Optional[int] = Query(None),
+):
     try:
         deno_ver = subprocess.check_output(["deno", "--version"], text=True, timeout=5).splitlines()[0]
     except Exception as exc:
         deno_ver = f"missing ({exc})"
+
+    bgutil_status: Any = "unreachable"
+    if HTTP_CLIENT is not None:
+        try:
+            ping = await HTTP_CLIENT.get("http://127.0.0.1:4416/ping", timeout=2.0)
+            if ping.status_code == 200:
+                bgutil_status = ping.json()
+            else:
+                bgutil_status = f"HTTP {ping.status_code}"
+        except Exception as exc:
+            bgutil_status = f"down ({str(exc)[:80]})"
+
     t0 = time.perf_counter()
     try:
-        stream_url, _, mime = await resolve_audio(video_id)
+        stream_url, _, mime, resolver = await resolve_audio(
+            video_id,
+            title=title,
+            artist=artist,
+            duration=duration,
+        )
         return {
             "ok": True,
             "ms": int((time.perf_counter() - t0) * 1000),
+            "resolver": resolver,
             "cached": video_id in STREAM_CACHE,
             "deno": deno_ver,
+            "bgutil_pot": bgutil_status,
             "yt_dlp": yt_dlp.version.__version__,
             "cookies": bool(COOKIE_FILE),
             "mime": mime,
@@ -559,26 +952,39 @@ async def debug_stream(video_id: str):
             "ok": False,
             "ms": int((time.perf_counter() - t0) * 1000),
             "deno": deno_ver,
+            "bgutil_pot": bgutil_status,
             "yt_dlp": yt_dlp.version.__version__,
             "cookies": bool(COOKIE_FILE),
-            "cookies_expired": "YT_COOKIES_EXPIRED" in err_str or _is_auth_or_bot_error(err_str),
             "error": err_str,
         }
 
 
 @app.api_route("/audio/{video_id}", methods=["GET", "HEAD"])
-async def audio_endpoint(video_id: str, request: Request):
-    return await proxy_audio(video_id, request)
+async def audio_endpoint(
+    video_id: str,
+    request: Request,
+    title: Optional[str] = Query(None),
+    artist: Optional[str] = Query(None),
+    duration: Optional[int] = Query(None),
+):
+    return await proxy_audio(video_id, request, title=title, artist=artist, duration=duration)
 
 
 @app.api_route("/stream/{video_id}", methods=["GET", "HEAD"])
 @app.api_route("/api/stream/{video_id}", methods=["GET", "HEAD"])
-async def stream_endpoint(video_id: str, request: Request):
+async def stream_endpoint(
+    video_id: str,
+    request: Request,
+    title: Optional[str] = Query(None),
+    artist: Optional[str] = Query(None),
+    duration: Optional[int] = Query(None),
+):
     accept = request.headers.get("accept", "")
     if request.method == "GET" and "application/json" in accept and "range" not in request.headers:
         proto = request.headers.get("x-forwarded-proto") or request.url.scheme
         host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
         base = f"{proto}://{host}".rstrip("/")
-        audio_url = f"{base}/audio/{video_id}"
+        qs = request.url.query
+        audio_url = f"{base}/audio/{video_id}{f'?{qs}' if qs else ''}"
         return {"url": audio_url, "streamUrl": audio_url, "audioUrl": audio_url}
-    return await proxy_audio(video_id, request)
+    return await proxy_audio(video_id, request, title=title, artist=artist, duration=duration)

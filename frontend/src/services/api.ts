@@ -124,17 +124,46 @@ function resolveRemoteUrl(baseUrl: string, maybeRelative?: string): string {
   return `${baseUrl}${maybeRelative.startsWith('/') ? '' : '/'}${maybeRelative}`;
 }
 
+function buildStreamPath(id: string, title?: string, artist?: string, duration?: number): string {
+  const params = new URLSearchParams();
+  if (title) params.set('title', title);
+  if (artist) params.set('artist', artist);
+  if (typeof duration === 'number' && duration > 0) params.set('duration', String(Math.round(duration)));
+  const qs = params.toString();
+  return `/api/stream/${encodeURIComponent(id)}${qs ? `?${qs}` : ''}`;
+}
+
+function appendTrackMetaToUrl(url: string, title?: string, artist?: string, duration?: number): string {
+  if (!url || !/\/(?:api\/)?(?:stream|audio)\//i.test(url)) return url;
+  try {
+    const isAbs = /^https?:\/\//i.test(url);
+    const parsed = new URL(url, isAbs ? undefined : 'http://sonix.local');
+    if (title && !parsed.searchParams.has('title')) parsed.searchParams.set('title', title);
+    if (artist && !parsed.searchParams.has('artist')) parsed.searchParams.set('artist', artist);
+    if (typeof duration === 'number' && duration > 0 && !parsed.searchParams.has('duration')) {
+      parsed.searchParams.set('duration', String(Math.round(duration)));
+    }
+    return isAbs ? parsed.toString() : `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return url;
+  }
+}
+
 function normalizeRemoteTrack(raw: RawRemoteTrack, baseUrl: string, idx: number): Track {
   const id = String(raw.id ?? `remote-${idx}-${Date.now()}`);
+  const title = raw.title ?? raw.name ?? 'Untitled Track';
+  const artist = raw.artist ?? 'Unknown Artist';
+  const duration = typeof raw.duration === 'number' && raw.duration > 0 ? raw.duration : 210;
   const coverSource = raw.coverUrl ?? raw.cover ?? raw.artwork ?? raw.thumbnail;
-  const streamSource = raw.streamUrl ?? raw.url ?? `/api/stream/${encodeURIComponent(id)}`;
+  const rawStream = raw.streamUrl ?? raw.url ?? buildStreamPath(id, title, artist, duration);
+  const streamSource = appendTrackMetaToUrl(rawStream, title, artist, duration);
 
   return {
     id,
-    title: raw.title ?? raw.name ?? 'Untitled Track',
-    artist: raw.artist ?? 'Unknown Artist',
+    title,
+    artist,
     album: raw.album ?? 'LAN Library',
-    duration: typeof raw.duration === 'number' && raw.duration > 0 ? raw.duration : 210,
+    duration,
     coverUrl: coverSource
       ? resolveRemoteUrl(baseUrl, coverSource)
       : INITIAL_CATALOG[idx % INITIAL_CATALOG.length].coverUrl,
@@ -288,6 +317,8 @@ export async function searchTracksApi(
 }
 
 export function getStreamUrl(track: Track): string {
-  if (track.streamUrl) return track.streamUrl;
-  return `${getApiBaseUrl()}/api/stream/${encodeURIComponent(track.id)}`;
+  if (track.streamUrl) {
+    return appendTrackMetaToUrl(track.streamUrl, track.title, track.artist, track.duration);
+  }
+  return `${getApiBaseUrl()}${buildStreamPath(track.id, track.title, track.artist, track.duration)}`;
 }

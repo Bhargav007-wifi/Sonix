@@ -7,14 +7,12 @@ Repository: `https://github.com/Bhargav007-wifi/Sonix` (`main` branch)
 
 ### 1. Live Render Backend (`backend/`)
 - **Live URL:** `https://sonix-g5c2.onrender.com`
-- **Runtime:** Docker (`backend/Dockerfile`) on Render free tier (`0.1 CPU`), Python 3.11 + FastAPI + Uvicorn + **Deno** (`/usr/local/bin/deno`) + `yt-dlp[default]` + `yt-dlp-ejs` + `httpx`.
-- **Auth / Cookies:** Loads Netscape cookies from the `YT_COOKIES` environment variable into a temp cookie file (`COOKIE_FILE`).
+- **Runtime:** Docker (`backend/Dockerfile`) on Render free tier (`0.1 CPU`), Python 3.11 + FastAPI + Uvicorn + **Deno** (`/usr/local/bin/deno`) + **`bgutil-ytdlp-pot-provider`** (Deno PO-token HTTP server on `127.0.0.1:4416`) + `yt-dlp[default]` + `yt-dlp-ejs` + `pycryptodome` + `httpx`.
 - **Fast Search (`_fast_yt_search`):** Fetches `https://www.youtube.com/results?search_query=...` over the shared pooled `httpx.AsyncClient` (`lifespan`) with `CONSENT=YES+...` cookie and desktop `User-Agent`, parses `ytInitialData` via `json.JSONDecoder().raw_decode`, and extracts `videoRenderer` items (`id`, `title`, `artist`, `duration`, `cover`). Falls back to `yt-dlp` `extract_flat` only when direct parsing returns empty. Uses 15-minute `SEARCH_CACHE` (`SEARCH_TTL = 900`).
-- **Audio Extraction & Streaming:**
-  - Serialized with `EXTRACT_SEM = asyncio.Semaphore(1)` and deduplicated via `INFLIGHT_RESOLVES` (no background prefetching, preventing CPU starvation on 0.1 CPU).
-  - `yt-dlp` options: `check_formats: False`, `socket_timeout: 15`, `cachedir: "/tmp/yt-dlp-cache"`, `remote_components: ["ejs:github"]`.
-  - Client waterfall: `default` → `tv` → `mweb` → `web_creator` → `android_vr_anon`, preferring direct non-m3u8 `m4a`/`mp4` audio.
-  - Streams via `206 Partial Content` HTTP Range proxy (`chunk_size=16384`) with CORS `*` and exposed `Content-Range`, `Accept-Ranges`, `Content-Length`, `Content-Type` headers.
+- **Cookie-Free Audio Extraction & Streaming:**
+  - **Primary Resolver (`_resolve_jiosaavn`):** Cleans YouTube title/artist noise, scores JioSaavn's public search API results (respecting duration and remix/slowed/cover keywords), DES-ECB decrypts the 320kbps/160kbps `aac.saavncdn.com` `.mp4` (AAC `audio/mp4`) URL, and proxies it with full `206 Partial Content` Range support — zero cookies, zero bot checks, ~0.3s startup.
+  - **Secondary Fallback (`yt-dlp` + `bgutil-ytdlp-pot-provider`):** Only runs for tracks JioSaavn doesn't have (niche remixes, slowed+reverb, unreleased tracks). Uses cookie-free PO-token clients backed by the local Deno `bgutil` server on `127.0.0.1:4416` (optionally falling back to `YT_COOKIES` if set), serialized with `EXTRACT_SEM = asyncio.Semaphore(1)` and deduplicated via `INFLIGHT_RESOLVES`.
+  - Streams via `206 Partial Content` HTTP Range proxy (`chunk_size=16384`) with CORS `*`, `X-Sonix-Resolver` header, and exposed `Content-Range`, `Accept-Ranges`, `Content-Length`, `Content-Type` headers.
 - **Endpoints:** `/`, `/health`, `/api/health`, `/library`, `/api/library`, `/api/tracks`, `/search`, `/api/search`, `/api/stream/{video_id}`, `/stream/{video_id}`, `/audio/{video_id}`, `/api/debug/{video_id}`.
 
 ### 2. Frontend (`frontend/`)
