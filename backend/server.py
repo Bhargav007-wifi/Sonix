@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import unicodedata
 
 import httpx
 import yt_dlp
@@ -175,51 +176,72 @@ def _is_auth_or_bot_error(text: str) -> bool:
 
 
 def _norm_text(text: str) -> str:
-    clean = html_lib.unescape(text or "").lower()
+    clean = html_lib.unescape(text or "")
+    clean = unicodedata.normalize("NFKD", clean).encode("ascii", "ignore").decode("ascii").lower()
     clean = NON_ALNUM_RE.sub(" ", clean)
     return " ".join(clean.split())
 
 
-def _clean_yt_metadata(raw_title: str, raw_artist: str) -> Tuple[str, str, bool]:
+def _clean_yt_metadata(raw_title: str, raw_artist: str) -> Tuple[str, str, str, bool]:
+    """Returns (primary_title, primary_artist, extra_artist_hints, is_music_video) and handles both
+    Western 'Artist - Song' and Indian/Bollywood 'Song - Movie | Cast | Singers' YouTube titles."""
     title = html_lib.unescape(raw_title or "").strip()
     artist = html_lib.unescape(raw_artist or "").strip()
     is_music_video = bool(re.search(r"\b(?:official\s+)?(?:music\s+)?video\b|\bmv\b|\bm/v\b", title, re.IGNORECASE))
 
-    # Strip trailing "| ..." pipe suffixes (e.g., "| T-Series | Official Video")
+    extra_hints = ""
     if "|" in title:
-        title = title.split("|", 1)[0].strip()
+        parts = [p.strip() for p in title.split("|") if p.strip()]
+        title = parts[0]
+        if len(parts) > 1:
+            extra_hints = " ".join(parts[1:])
 
-    # Clean noise brackets
     cleaned_title = NOISE_BRACKET_RE.sub(" ", title)
     cleaned_title = re.sub(r"\s+", " ", cleaned_title).strip(" -–—")
 
-    # Clean "- Topic" / "VEVO" from YouTube uploader names
     cleaned_artist = re.sub(r"\s*-\s*Topic$", "", artist, flags=re.IGNORECASE).strip()
     cleaned_artist = re.sub(r"VEVO$", "", cleaned_artist, flags=re.IGNORECASE).strip()
+    norm_uploader = _norm_text(cleaned_artist)
+    uploader_is_label = bool(
+        not cleaned_artist
+        or GENERIC_CHANNEL_RE.search(cleaned_artist)
+        or re.search(r"\b(?:sony|t[\s-]?series|zee|tips|yrf|saregama|universal|warner|atlantic|republic|columbia|interscope)\b", cleaned_artist, re.IGNORECASE)
+    )
 
-    # If YouTube title is "Artist - Song Title", extract both cleanly
+    alt_title = ""
     for sep in (" - ", " – ", " — "):
         if sep in cleaned_title:
             left, right = cleaned_title.split(sep, 1)
             left, right = left.strip(), right.strip()
             if left and right:
-                # Prefer parsed artist if uploader is generic (e.g. "7clouds Indie") or matches left side
-                if not cleaned_artist or GENERIC_CHANNEL_RE.search(cleaned_artist) or _norm_text(left) in _norm_text(cleaned_artist) or _norm_text(cleaned_artist) in _norm_text(left):
+                norm_left = _norm_text(left)
+                # Case 1: Uploader matches left side ("The Weeknd - Blinding Lights" by "The Weeknd")
+                if norm_uploader and not uploader_is_label and (norm_left in norm_uploader or norm_uploader in norm_left):
                     cleaned_artist = left
                     cleaned_title = right
+                # Case 2: Pipe segments exist or uploader is a Bollywood/music label -> usually "Song - Movie"
+                elif extra_hints or (uploader_is_label and re.search(r"\b(?:sony|t[\s-]?series|zee|tips|yrf|saregama)\b", artist, re.IGNORECASE)):
+                    cleaned_title = left
+                    alt_title = right
+                    extra_hints = f"{right} {extra_hints}".strip()
+                    if uploader_is_label:
+                        cleaned_artist = ""
                 else:
-                    # Still strip leading artist prefix from title
+                    # Standard "Artist - Song", but keep left as fallback alt_title in case it was "Song - Album"
+                    cleaned_artist = left
                     cleaned_title = right
+                    alt_title = left
                 break
 
     cleaned_title = FEAT_RE.sub("", cleaned_title).strip(" -–—()[]")
     cleaned_title = re.sub(r"\s+", " ", cleaned_title).strip()
 
-    if GENERIC_CHANNEL_RE.search(cleaned_artist):
-        stripped = GENERIC_CHANNEL_RE.sub("", cleaned_artist).strip(" -–—")
-        cleaned_artist = stripped
+    if uploader_is_label and cleaned_artist and GENERIC_CHANNEL_RE.search(cleaned_artist):
+        cleaned_artist = GENERIC_CHANNEL_RE.sub("", cleaned_artist).strip(" -–—")
 
-    return cleaned_title, cleaned_artist, is_music_video
+    # Combine alt_title + extra_hints into artist/context hints for scoring
+    context_hints = " ".join(x for x in (cleaned_artist, extra_hints) if x).strip()
+    return cleaned_title, cleaned_artist, alt_title, is_music_video or bool(context_hints and False)
 
 
 def _token_overlap(a: str, b: str) -> float:
@@ -304,43 +326,21 @@ async def _resolve_jiosaavn(
     if not raw_title:
         return None
 
-    clean_title, clean_artist, is_music_video = _clean_yt_metadata(raw_title, raw_artist)
+    clean_title, clean_artist, alt_title, is_music_video = _clean_yt_metadata(raw_title, raw_artist)
     if not clean_title:
         return None
 
     raw_low = raw_title.lower()
     requested_niche = [kw for kw in NICHE_EDIT_KEYWORDS if kw in raw_low]
+    norm_raw_all = _norm_text(f"{raw_title} {raw_artist}")
 
-    query = f"{clean_title} {clean_artist}".strip() if clean_artist else clean_title
-    try:
-        resp = await client.get(
-            "https://www.jiosaavn.com/api.php",
-            params={
-                "__call": "search.getResults",
-                "_format": "json",
-                "_marker": "0",
-                "api_version": "4",
-                "ctx": "web6dot0",
-                "p": "1",
-                "n": "8",
-                "q": query,
-            },
-            headers={
-                "User-Agent": YT_DESKTOP_UA,
-                "Accept": "application/json",
-            },
-            timeout=6.0,
-        )
-        if resp.status_code != 200:
-            return None
-        payload = resp.json()
-    except Exception as exc:
-        logger.warning("JioSaavn search failed for '%s': %s", query, exc)
-        return None
-
-    results = payload.get("results") or []
-    if not results:
-        return None
+    queries: List[str] = []
+    if clean_artist:
+        queries.append(f"{clean_title} {clean_artist}")
+    if alt_title and alt_title.lower() != clean_artist.lower():
+        queries.append(f"{clean_title} {alt_title}")
+    queries.append(clean_title)
+    queries = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
 
     norm_target_title = _norm_text(clean_title)
     norm_target_artist = _norm_text(clean_artist)
@@ -348,81 +348,117 @@ async def _resolve_jiosaavn(
     best_score = 0.0
     best_item: Optional[Dict[str, Any]] = None
 
-    for item in results:
-        if not isinstance(item, dict):
-            continue
-        more = item.get("more_info") or {}
-        enc_url = more.get("encrypted_media_url")
-        if not enc_url:
-            continue
-
-        cand_title_raw = html_lib.unescape(str(item.get("title") or ""))
-        # Strip "(From ...)" movie tags for fairer title comparison
-        cand_title_clean = re.sub(r"\s*\(From\s+[^)]+\)", "", cand_title_raw, flags=re.IGNORECASE).strip()
-        cand_title_low = cand_title_raw.lower()
-
-        # Respect niche keywords: if user picked a slowed/reverb/remix/instrumental, only match if candidate has it too
-        if requested_niche and not any(kw in cand_title_low for kw in requested_niche):
-            continue
-        # Conversely, if user asked for the original track, avoid matching a remix/lofi/karaoke/instrumental unless requested
-        if not requested_niche and any(kw in cand_title_low for kw in ("karaoke", "instrumental", "8d", "slowed", "sped up", "ringtone")):
-            continue
-
-        norm_cand_title = _norm_text(cand_title_clean)
-        title_seq = SequenceMatcher(None, norm_target_title, norm_cand_title).ratio()
-        title_tok = _token_overlap(norm_target_title, norm_cand_title)
-        title_sim = max(title_seq, title_tok)
-        if norm_target_title and norm_cand_title and (norm_target_title in norm_cand_title or norm_cand_title in norm_target_title):
-            title_sim = max(title_sim, 0.88)
-
-        if title_sim < 0.55:
-            continue
-
-        artist_parts: List[str] = []
-        artist_map = more.get("artistMap") or {}
-        for key in ("primary_artists", "featured_artists", "artists"):
-            for a in artist_map.get(key) or []:
-                if isinstance(a, dict) and a.get("name"):
-                    artist_parts.append(str(a["name"]))
-        if item.get("subtitle"):
-            artist_parts.append(str(item["subtitle"]))
-        if more.get("music"):
-            artist_parts.append(str(more["music"]))
-        norm_cand_artists = _norm_text(" ".join(artist_parts))
-
-        artist_sim = 0.0
-        if norm_target_artist:
-            if norm_target_artist in norm_cand_artists:
-                artist_sim = 1.0
-            else:
-                target_words = [w for w in norm_target_artist.split() if len(w) > 1]
-                if target_words:
-                    hits = sum(1 for w in target_words if w in norm_cand_artists)
-                    artist_sim = hits / len(target_words)
-        else:
-            artist_sim = 0.6  # Neutral when artist couldn't be determined
-
-        cand_dur = int(more.get("duration") or 0)
-        dur_bonus = 0.0
-        if target_dur > 0 and cand_dur > 0:
-            diff = abs(target_dur - cand_dur)
-            if diff <= 15:
-                dur_bonus = 0.22
-            elif diff <= 30:
-                dur_bonus = 0.10
-            elif is_music_video and diff <= 75:
-                dur_bonus = 0.04
-            elif diff > 90:
+    for q_idx, query in enumerate(queries[:2]):
+        try:
+            resp = await client.get(
+                "https://www.jiosaavn.com/api.php",
+                params={
+                    "__call": "search.getResults",
+                    "_format": "json",
+                    "_marker": "0",
+                    "api_version": "4",
+                    "ctx": "web6dot0",
+                    "p": "1",
+                    "n": "15",
+                    "q": query,
+                },
+                headers={
+                    "User-Agent": YT_DESKTOP_UA,
+                    "Accept": "application/json",
+                },
+                timeout=6.0,
+            )
+            if resp.status_code != 200:
                 continue
+            payload = resp.json()
+        except Exception as exc:
+            logger.warning("JioSaavn search failed for '%s': %s", query, exc)
+            continue
+
+        results = payload.get("results") or []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            more = item.get("more_info") or {}
+            enc_url = more.get("encrypted_media_url")
+            if not enc_url:
+                continue
+
+            cand_title_raw = html_lib.unescape(str(item.get("title") or ""))
+            cand_title_clean = re.sub(r"\s*\(From\s+[^)]+\)", "", cand_title_raw, flags=re.IGNORECASE).strip()
+            cand_title_low = cand_title_raw.lower()
+
+            if requested_niche and not any(kw in cand_title_low for kw in requested_niche):
+                continue
+            if not requested_niche and any(kw in cand_title_low for kw in ("karaoke", "instrumental", "8d", "slowed", "sped up", "ringtone", "tribute", "piano version", "lullaby")):
+                continue
+
+            norm_cand_title = _norm_text(cand_title_clean)
+            title_seq = SequenceMatcher(None, norm_target_title, norm_cand_title).ratio()
+            title_tok = _token_overlap(norm_target_title, norm_cand_title)
+            title_sim = max(title_seq, title_tok)
+            if norm_target_title and norm_cand_title and (norm_target_title in norm_cand_title or norm_cand_title in norm_target_title):
+                title_sim = max(title_sim, 0.88)
+
+            if title_sim < 0.55:
+                continue
+
+            artist_parts: List[str] = []
+            artist_map = more.get("artistMap") or {}
+            for key in ("primary_artists", "featured_artists", "artists"):
+                for a in artist_map.get(key) or []:
+                    if isinstance(a, dict) and a.get("name"):
+                        artist_parts.append(str(a["name"]))
+            if item.get("subtitle"):
+                artist_parts.append(str(item["subtitle"]))
+            if more.get("music"):
+                artist_parts.append(str(more["music"]))
+            if more.get("album"):
+                artist_parts.append(str(more["album"]))
+            norm_cand_artists = _norm_text(" ".join(artist_parts))
+
+            artist_sim = 0.0
+            if norm_target_artist:
+                if norm_target_artist in norm_cand_artists:
+                    artist_sim = 1.0
+                else:
+                    target_words = [w for w in norm_target_artist.split() if len(w) > 1]
+                    if target_words:
+                        hits = sum(1 for w in target_words if w in norm_cand_artists)
+                        artist_sim = hits / len(target_words)
             else:
-                dur_bonus = -0.18
+                # Match candidate primary artist/album tokens against full raw YouTube title (great for Bollywood titles)
+                cand_words = [w for w in norm_cand_artists.split() if len(w) > 2]
+                if cand_words and any(w in norm_raw_all for w in cand_words):
+                    artist_sim = 0.92
+                else:
+                    artist_sim = 0.6
 
-        score = (title_sim * 0.62) + (artist_sim * 0.38) + dur_bonus
-        if score > best_score:
-            best_score = score
-            best_item = item
+            cand_dur = int(more.get("duration") or 0)
+            dur_bonus = 0.0
+            if target_dur > 0 and cand_dur > 0:
+                diff = abs(target_dur - cand_dur)
+                if diff <= 15:
+                    dur_bonus = 0.22
+                elif diff <= 30:
+                    dur_bonus = 0.12
+                elif is_music_video and diff <= 80:
+                    dur_bonus = 0.06
+                elif diff > 100:
+                    continue
+                else:
+                    dur_bonus = -0.14
 
-    if not best_item or best_score < 0.72:
+            score = (title_sim * 0.62) + (artist_sim * 0.38) + dur_bonus
+            if score > best_score:
+                best_score = score
+                best_item = item
+
+        # If first query already got a very strong match, skip second query
+        if best_item and best_score >= 0.90:
+            break
+
+    if not best_item or best_score < 0.70:
         logger.info("JioSaavn skipped for %s ('%s' / '%s'): best_score=%.2f", video_id, clean_title, clean_artist, best_score)
         return None
 
