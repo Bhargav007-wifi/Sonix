@@ -17,7 +17,7 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         manifestFilename: 'manifest.json',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'icon-512.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: [],
         manifest: {
           id: base,
           name: 'Sonix Audio',
@@ -26,7 +26,7 @@ export default defineConfig(() => {
           start_url: base,
           scope: base,
           display: 'standalone',
-          orientation: 'portrait-primary',
+          orientation: 'any',
           theme_color: '#070709',
           background_color: '#070709',
           icons: [
@@ -38,12 +38,6 @@ export default defineConfig(() => {
             },
             {
               src: `${base}pwa-512x512.png`,
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: `${base}icon-512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',

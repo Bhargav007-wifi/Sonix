@@ -17,12 +17,12 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
       <button
         type="button"
         onClick={install}
-        className={`min-h-[44px] flex items-center justify-center gap-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 font-medium transition-colors active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer hover-surface-strong ${
-          compact ? 'min-w-[44px] px-3 text-xs' : 'w-full px-3.5 py-2.5 text-sm'
+        className={`flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-500/20 to-purple-500/25 border border-cyan-300/35 text-cyan-100 font-semibold transition-all hover:border-cyan-300/60 hover:from-cyan-500/30 hover:to-purple-500/35 active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer backdrop-blur-md shadow-[0_0_20px_rgba(34,211,238,0.16)] ${
+          compact ? 'min-h-[38px] px-3 text-xs' : 'w-full min-h-[44px] px-3.5 py-2.5 text-sm'
         }`}
         aria-label="Install Sonix App"
       >
-        <Download className="w-4 h-4 shrink-0" />
+        <Download className="w-4 h-4 shrink-0 text-cyan-300" />
         <span>Install App</span>
       </button>
     );

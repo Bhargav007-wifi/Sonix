@@ -3,7 +3,13 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('../frontend/dist', 'web'), ('sonix.ico', '.')]
 binaries = []
-hiddenimports = ['uvicorn.loops.auto', 'uvicorn.protocols.http.auto']
+hiddenimports = [
+    'uvicorn.loops.auto',
+    'uvicorn.protocols.http.auto',
+    'uvicorn.protocols.websockets.auto',
+    'uvicorn.lifespan.on',
+    'uvicorn.logging',
+]
 tmp_ret = collect_all('yt_dlp_ejs')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 

@@ -269,6 +269,11 @@ export default function App() {
             </div>
           </header>
 
+          {/* Desktop Top Utility Bar (renders Install App button when Chromium supports PWA install) */}
+          <div className="hidden md:flex items-center justify-end max-w-6xl mx-auto px-8 pt-5 empty:hidden">
+            <PWAInstallButton compact />
+          </div>
+
           {/* Offline Notice Banner (only rendered when offline) */}
           {!isOnline && (
             <div className="mx-4 md:mx-8 mt-2 md:mt-6 rounded-xl bg-amber-500/10 border border-amber-500/25 px-4 py-2.5 flex items-center gap-2.5 text-xs text-amber-200">

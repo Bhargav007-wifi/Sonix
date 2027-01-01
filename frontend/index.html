@@ -40,6 +40,16 @@
           },
           true
         );
+        window.__sonixDeferredInstallPrompt = null;
+        window.addEventListener('beforeinstallprompt', function (e) {
+          e.preventDefault();
+          window.__sonixDeferredInstallPrompt = e;
+          window.dispatchEvent(new Event('sonix:installable'));
+        });
+        window.addEventListener('appinstalled', function () {
+          window.__sonixDeferredInstallPrompt = null;
+          window.dispatchEvent(new Event('sonix:installed'));
+        });
       })();
     </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />

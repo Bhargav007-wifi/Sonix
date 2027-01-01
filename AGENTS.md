@@ -30,15 +30,17 @@ Repository: `https://github.com/Bhargav007-wifi/Sonix` (`main` branch)
   - `SearchView.tsx` & `api.ts`: 450ms search debounce, `AbortController` request cancellation, 15000ms search fetch timeout, single clear button (no duplicate browser `×`).
   - `useAudioPlayer.ts`: Tracks `isBuffering` from `<audio>` `loadstart`/`waiting` → `true` and `playing`/`canplay`/`pause`/`error` → `false`, displaying a clean spinner in place of play/pause controls.
   - Subpath support: `vite.config.ts` respects `VITE_BASE` (defaults to `/` for Desktop `Sonix.exe` & Capacitor; set to `/Sonix/` for GitHub Pages).
-  - PWA assets: `frontend/public/manifest.json`, `apple-touch-icon.png`, `icon-512.png`, `pwa-192x192.png`, `pwa-512x512.png`, `pwa-maskable-512x512.png`, and iOS standalone meta tags in `frontend/index.html`.
+  - PWA assets: `frontend/public/manifest.json`, `apple-touch-icon.png`, `icon-512.png`, `pwa-192x192.png`, `pwa-512x512.png`, `pwa-maskable-512x512.png`, early `beforeinstallprompt` capture in `frontend/index.html` + `usePWAInstall.ts` + `PWAInstallButton.tsx` (in Desktop header, Sidebar, and Mobile header), and iOS standalone meta tags in `frontend/index.html`.
 
 ### 3. Desktop App (`backend/desktop.py`)
-- PyWebView + FastAPI desktop bundle (`Sonix.exe`) serving `frontend/dist` at `http://127.0.0.1:8765`.
+- PyWebView + FastAPI desktop bundle (`Sonix.exe` / `Sonix-Windows.exe`) built via `backend/Sonix.spec` + `backend/requirements-desktop.txt`, serving `frontend/dist` at `http://127.0.0.1:8765`.
 
 ### 4. Automated Deployment (GitHub Actions + Render)
 - **Backend:** Render auto-deploys `backend/` on every push to `main`.
-- **iPhone PWA (GitHub Pages):** `.github/workflows/deploy-pwa.yml` builds `frontend/` with `VITE_BASE=/Sonix/` on push to `main` and deploys to `https://bhargav007-wifi.github.io/Sonix/`.
-- **Android APK (GitHub Release):** `.github/workflows/build-android.yml` runs on `ubuntu-latest` (Node 24 + Java 21 + Android SDK), builds `frontend/`, runs `npx cap add/sync android`, compiles `Sonix-Android.apk` via Gradle, and publishes to the rolling `latest` release: `https://github.com/Bhargav007-wifi/Sonix/releases/download/latest/Sonix-Android.apk`.
+- **iPhone / Windows PWA (GitHub Pages):** `.github/workflows/deploy-pwa.yml` builds `frontend/` with `VITE_BASE=/Sonix/` on push to `main` and deploys to `https://bhargav007-wifi.github.io/Sonix/`.
+- **Android APK & Windows EXE (GitHub Release):** `.github/workflows/build-android.yml` runs parallel `build-android` (`ubuntu-latest`) and `build-windows` (`windows-latest`, PyInstaller + `Sonix.spec`) jobs and publishes both `Sonix-Android.apk` and `Sonix-Windows.exe` atomically to the rolling `latest` release:
+  - `https://github.com/Bhargav007-wifi/Sonix/releases/download/latest/Sonix-Android.apk`
+  - `https://github.com/Bhargav007-wifi/Sonix/releases/download/latest/Sonix-Windows.exe`
 
 ## Hard Rules (NEVER BREAK)
 1. **Desktop `Sonix.exe` bypass:** Never touch or break the `127.0.0.1:8765` / `localhost:8765` early-return guard in `frontend/src/mobileApi.ts`, and keep default Vite `base` as `'/'` when `VITE_BASE` is unset.
