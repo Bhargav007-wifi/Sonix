@@ -6,7 +6,9 @@ ENV XDG_CACHE_HOME=/tmp/.cache
 
 WORKDIR /app
 COPY requirements-server.txt .
-RUN pip install --no-cache-dir --upgrade pip \
+ARG YTDLP_CACHE_BUST=2027-01-01-v1
+RUN echo "Refreshing yt-dlp layer: ${YTDLP_CACHE_BUST}" \
+    && pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir --upgrade -r requirements-server.txt
 
 COPY server.py .

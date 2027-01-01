@@ -31,16 +31,51 @@
     return url;
   };
 
-  // 1. Rewrite fetch()
+  // 1. Rewrite fetch() with automatic cold-start retry on 502/503/504 for GET requests
   const origFetch = window.fetch.bind(window);
+  const fetchWithRetry = async (req: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const method = (init?.method || (req instanceof Request ? req.method : "GET")).toUpperCase();
+    const targetUrl =
+      typeof req === "string" ? req : req instanceof URL ? req.toString() : req.url;
+    const isBackendGet = method === "GET" && targetUrl.startsWith(getServer());
+
+    if (!isBackendGet) return origFetch(req, init);
+
+    let lastResp: Response | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (init?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      try {
+        const resp = await origFetch(req, init);
+        if (resp.status !== 502 && resp.status !== 503 && resp.status !== 504) {
+          return resp;
+        }
+        lastResp = resp;
+        // Don't retry if backend returned an explicit non-transient extraction error JSON
+        if (resp.status === 502) {
+          try {
+            const clone = resp.clone();
+            const txt = await clone.text();
+            if (txt.includes("YT_COOKIES_EXPIRED") || txt.includes("extract failed")) {
+              return resp;
+            }
+          } catch {}
+        }
+      } catch (err) {
+        if (init?.signal?.aborted || attempt === 2) throw err;
+      }
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+    return lastResp!;
+  };
+
   window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
-    if (typeof input === "string") return origFetch(rewriteUrl(input), init);
-    if (input instanceof URL) return origFetch(rewriteUrl(input.toString()), init);
+    if (typeof input === "string") return fetchWithRetry(rewriteUrl(input), init);
+    if (input instanceof URL) return fetchWithRetry(rewriteUrl(input.toString()), init);
     if (input instanceof Request) {
       const next = rewriteUrl(input.url);
-      if (next !== input.url) return origFetch(new Request(next, input), init);
+      if (next !== input.url) return fetchWithRetry(new Request(next, input), init);
     }
-    return origFetch(input, init);
+    return fetchWithRetry(input, init);
   };
 
   // 2. Rewrite XMLHttpRequest
@@ -108,27 +143,32 @@
     }
   } catch {}
 
-  // 5. Show a brief toast if <audio> ever fails to play (no more silent failures)
+  // 5. Show a clear toast if <audio> fails to play (inspects real backend reason)
   const showErr = (msg: string) => {
     let el = document.getElementById("sonix-audio-err");
     if (!el) {
       el = document.createElement("div");
       el.id = "sonix-audio-err";
       el.style.cssText =
-        "position:fixed;left:12px;right:12px;bottom:86px;z-index:10000;background:rgba(190,24,93,0.92);color:#fff;padding:8px 12px;border-radius:10px;font-size:12px;font-weight:600;text-align:center;backdrop-filter:blur(8px);";
+        "position:fixed;left:12px;right:12px;bottom:86px;z-index:10000;background:rgba(190,24,93,0.94);color:#fff;padding:10px 14px;border-radius:12px;font-size:12px;font-weight:600;text-align:center;backdrop-filter:blur(10px);box-shadow:0 8px 28px rgba(0,0,0,0.45);";
       document.body.appendChild(el);
     }
     el.textContent = msg;
     el.style.display = "block";
     clearTimeout((el as any)._t);
-    (el as any)._t = setTimeout(() => { el!.style.display = "none"; }, 5000);
+    (el as any)._t = setTimeout(() => { el!.style.display = "none"; }, 6500);
   };
+
+  window.addEventListener("sonix:audio-error", (e: Event) => {
+    const detail = (e as CustomEvent<string>).detail;
+    if (detail) showErr(detail);
+  });
 
   window.addEventListener("error", (e) => {
     const t = e.target as any;
-    if (t && t.tagName === "AUDIO") {
+    if (t && t.tagName === "AUDIO" && !(t as any).__sonixManagedRetry) {
       const code = t.error ? t.error.code : "?";
-      showErr(`Audio error (code ${code}): ${t.currentSrc || t.src || "no src"}`);
+      showErr(`Playback failed (code ${code}). Tap Play to retry.`);
     }
   }, true);
 

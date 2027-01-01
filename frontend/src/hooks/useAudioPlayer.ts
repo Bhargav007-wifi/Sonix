@@ -59,6 +59,9 @@ export function useAudioPlayer(initialTracks: Track[]) {
   const synthBaseTimeRef = useRef<number>(0);
   const synthPlayStartedAtRef = useRef<number>(0);
   const isLoadedTrackIdRef = useRef<string | null>(null);
+  const retryCountRef = useRef<number>(0);
+  const retryTimerRef = useRef<number | null>(null);
+  const desiredPlayRef = useRef<boolean>(false);
 
   isPlayingRef.current = isPlaying;
   currentTrackRef.current = currentTrack;
@@ -75,10 +78,13 @@ export function useAudioPlayer(initialTracks: Track[]) {
     audio.preload = 'auto';
     audio.crossOrigin = 'anonymous';
     audio.setAttribute('playsinline', 'true');
+    audio.setAttribute('webkit-playsinline', 'true');
+    (audio as any).__sonixManagedRetry = true;
     audio.volume = isMuted ? 0 : volume;
     audioRef.current = audio;
 
     return () => {
+      if (retryTimerRef.current) window.clearTimeout(retryTimerRef.current);
       audio.pause();
       audio.removeAttribute('src');
       audio.load();
@@ -131,6 +137,13 @@ export function useAudioPlayer(initialTracks: Track[]) {
       const isSynth = track.source === 'local-catalog' && !track.streamUrl;
       const src = getPlayableAudioSrc(track);
 
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      retryCountRef.current = 0;
+      desiredPlayRef.current = autoPlay;
+
       if (isLoadedTrackIdRef.current !== track.id || audio.src !== src) {
         audio.pause();
         audio.src = src;
@@ -150,6 +163,7 @@ export function useAudioPlayer(initialTracks: Track[]) {
         if (!isSynth) {
           setIsBuffering(true);
         }
+        // Call play() synchronously inside the tap gesture so iOS Safari allows audio playback
         audio
           .play()
           .then(() => {
@@ -158,8 +172,11 @@ export function useAudioPlayer(initialTracks: Track[]) {
             updateMediaSessionPosition(0, track.duration);
           })
           .catch(() => {
-            setIsPlaying(false);
-            setIsBuffering(false);
+            // Leave buffering intact if an automatic retry is already scheduled
+            if (!retryTimerRef.current) {
+              setIsPlaying(false);
+              setIsBuffering(false);
+            }
           });
       } else {
         audio.pause();
@@ -272,7 +289,12 @@ export function useAudioPlayer(initialTracks: Track[]) {
 
     const isSynth = track.source === 'local-catalog' && !track.streamUrl;
 
-    if (isPlayingRef.current) {
+    if (isPlayingRef.current || retryTimerRef.current) {
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      desiredPlayRef.current = false;
       if (isSynth) {
         const elapsed = (performance.now() - synthPlayStartedAtRef.current) / 1000;
         synthBaseTimeRef.current = Math.min(durationRef.current, synthBaseTimeRef.current + elapsed);
@@ -283,6 +305,8 @@ export function useAudioPlayer(initialTracks: Track[]) {
       setIsPlaying(false);
       setIsBuffering(false);
     } else {
+      desiredPlayRef.current = true;
+      retryCountRef.current = 0;
       const src = getPlayableAudioSrc(track);
       const needsLoad = isLoadedTrackIdRef.current !== track.id || !audio.src;
       if (needsLoad) {
@@ -305,8 +329,10 @@ export function useAudioPlayer(initialTracks: Track[]) {
           updateMediaSessionPosition(currentTimeRef.current, durationRef.current);
         })
         .catch(() => {
-          setIsPlaying(false);
-          setIsBuffering(false);
+          if (!retryTimerRef.current) {
+            setIsPlaying(false);
+            setIsBuffering(false);
+          }
         });
     }
   }, [updateMediaSessionPosition]);
@@ -465,16 +491,102 @@ export function useAudioPlayer(initialTracks: Track[]) {
     };
 
     const handlePlaying = () => {
+      retryCountRef.current = 0;
       setIsBuffering(false);
     };
 
     const handleCanPlay = () => {
+      retryCountRef.current = 0;
       setIsBuffering(false);
     };
 
+    const emitAudioError = (message: string) => {
+      window.dispatchEvent(new CustomEvent('sonix:audio-error', { detail: message }));
+    };
+
     const handleError = () => {
-      setIsBuffering(false);
-      setIsPlaying(false);
+      const track = currentTrackRef.current;
+      const isSynth = track?.source === 'local-catalog' && !track.streamUrl;
+
+      if (!track || isSynth || !desiredPlayRef.current) {
+        setIsBuffering(false);
+        setIsPlaying(false);
+        return;
+      }
+
+      const currentUrl = audio.currentSrc || audio.src || getPlayableAudioSrc(track);
+      const trackIdAtError = track.id;
+
+      // Probe stream endpoint to separate transient 502/503/504 cold starts from real failures
+      void (async () => {
+        let status = 0;
+        let detail = '';
+        try {
+          const probe = await fetch(currentUrl, {
+            method: 'GET',
+            headers: { Range: 'bytes=0-1' },
+          });
+          status = probe.status;
+          if (status >= 400) {
+            const text = await probe.text();
+            try {
+              const parsed = JSON.parse(text);
+              detail = String(parsed?.detail || '');
+            } catch {
+              detail = text.slice(0, 140);
+            }
+          }
+        } catch {
+          status = 503;
+        }
+
+        // Abort if user switched tracks or paused while probing
+        if (currentTrackRef.current?.id !== trackIdAtError || !desiredPlayRef.current) {
+          return;
+        }
+
+        const isCookiesExpired =
+          detail.includes('YT_COOKIES_EXPIRED') ||
+          /sign in to confirm|not a bot|please sign in/i.test(detail);
+
+        const isTransient =
+          !isCookiesExpired && (status === 0 || status === 502 || status === 503 || status === 504 || status === 200 || status === 206);
+
+        if (isTransient && retryCountRef.current < 2) {
+          retryCountRef.current += 1;
+          const delayMs = retryCountRef.current * 2000;
+          setIsBuffering(true);
+          if (status === 503 || status === 504 || status === 0) {
+            emitAudioError(`Server waking up — retrying playback (${retryCountRef.current}/2)...`);
+          }
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            if (currentTrackRef.current?.id !== trackIdAtError || !desiredPlayRef.current) return;
+            const baseSrc = getPlayableAudioSrc(track);
+            const sep = baseSrc.includes('?') ? '&' : '?';
+            audio.src = `${baseSrc}${sep}_retry=${retryCountRef.current}&t=${Date.now()}`;
+            audio.load();
+            audio.play().catch(() => {
+              setIsBuffering(false);
+              setIsPlaying(false);
+            });
+          }, delayMs);
+          return;
+        }
+
+        setIsBuffering(false);
+        setIsPlaying(false);
+        desiredPlayRef.current = false;
+
+        if (isCookiesExpired) {
+          emitAudioError('YouTube blocked the server session — YT_COOKIES on Render needs to be refreshed.');
+        } else if (detail) {
+          emitAudioError(`Playback failed (${status || 'error'}): ${detail.slice(0, 110)}`);
+        } else {
+          const code = audio.error ? audio.error.code : '?';
+          emitAudioError(`Playback failed (HTTP ${status || '?'} / media code ${code}). Tap Play to retry.`);
+        }
+      })();
     };
 
     audio.addEventListener('loadedmetadata', handleLoadedMetadata);
