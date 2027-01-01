@@ -26,6 +26,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
+from discord_rpc import DISCORD_RPC
+
 try:
     from Crypto.Cipher import DES as _DES_CIPHER
 except Exception:
@@ -57,6 +59,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        DISCORD_RPC.close()
         await HTTP_CLIENT.aclose()
         HTTP_CLIENT = None
 
@@ -175,6 +178,16 @@ class ResolveUrlRequest(BaseModel):
     url: str
     title: Optional[str] = None
     artist: Optional[str] = None
+
+
+class DiscordRpcRequest(BaseModel):
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    thumbnail: str = ""
+    duration: float = 0.0
+    position: float = 0.0
+    is_playing: bool = False
 
 
 class _YdlCaptureLogger:
@@ -1964,6 +1977,12 @@ async def proxy_audio(
 @app.get("/api/health")
 def health():
     return {"ok": True, "app": "Sonix Cloud API"}
+
+
+@app.post("/discord-rpc")
+@app.post("/api/discord-rpc")
+def discord_rpc_update(body: DiscordRpcRequest):
+    return DISCORD_RPC.update(body.model_dump())
 
 
 @app.get("/library")

@@ -9,9 +9,14 @@ hiddenimports = [
     'uvicorn.protocols.websockets.auto',
     'uvicorn.lifespan.on',
     'uvicorn.logging',
+    'discord_rpc',
+    'pypresence',
+    'pypresence.types',
 ]
 tmp_ret = collect_all('yt_dlp_ejs')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret_rpc = collect_all('pypresence')
+datas += tmp_ret_rpc[0]; binaries += tmp_ret_rpc[1]; hiddenimports += tmp_ret_rpc[2]
 
 
 a = Analysis(

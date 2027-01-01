@@ -1,4 +1,11 @@
-export type NavTab = 'search' | 'library' | 'queue';
+export type NavTab = 'search' | 'library' | 'queue' | 'playlist' | 'playlists';
+
+export interface Playlist {
+  id: string;
+  name: string;
+  tracks: Track[];
+  createdAt: string;
+}
 
 export type RepeatMode = 'off' | 'all' | 'one';
 

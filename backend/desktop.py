@@ -12,6 +12,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from discord_rpc import DISCORD_RPC
 
 IS_FROZEN = getattr(sys, "frozen", False)
 
@@ -120,10 +123,26 @@ def proxy_audio(video_id: str, request: Request) -> StreamingResponse:
         media_type=upstream.headers.get("Content-Type", "audio/mp4"),
     )
 
+class DiscordRpcRequest(BaseModel):
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    thumbnail: str = ""
+    duration: float = 0.0
+    position: float = 0.0
+    is_playing: bool = False
+
+
 @app.get("/health")
 @app.get("/api/health")
 def health():
     return {"ok": True}
+
+
+@app.post("/discord-rpc")
+@app.post("/api/discord-rpc")
+def discord_rpc_update(body: DiscordRpcRequest):
+    return DISCORD_RPC.update(body.model_dump())
 
 @app.get("/library")
 @app.get("/api/library")
@@ -236,4 +255,5 @@ if __name__ == "__main__":
     wait_for_server()
     webview.create_window("Sonix", f"http://127.0.0.1:{PORT}", width=1280, height=800, background_color="#07040e")
     webview.start(apply_icon_safely)
+    DISCORD_RPC.close()
     os._exit(0)

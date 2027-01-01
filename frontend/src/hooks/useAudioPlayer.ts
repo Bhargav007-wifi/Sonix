@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { reportDiscordRpc } from '../services/discordRpc';
 import { getPlayableAudioSrc } from '../services/synthAudio';
 import type { RepeatMode, Track } from '../types/music';
 import { getAbsoluteUrl } from '../utils/format';
@@ -245,6 +246,7 @@ export function useAudioPlayer(initialTracks: Track[]) {
         setCurrentTime(0);
         currentTimeRef.current = 0;
         updateMediaSessionPosition(0, durationRef.current);
+        reportDiscordRpc(track, 0, durationRef.current, isPlayingRef.current, true);
       }
       return;
     }
@@ -278,6 +280,7 @@ export function useAudioPlayer(initialTracks: Track[]) {
       setCurrentTime(clamped);
       currentTimeRef.current = clamped;
       updateMediaSessionPosition(clamped, dur);
+      reportDiscordRpc(track, clamped, dur, isPlayingRef.current, true);
     },
     [updateMediaSessionPosition]
   );
@@ -758,7 +761,13 @@ export function useAudioPlayer(initialTracks: Track[]) {
     };
   }, [togglePlay, playPrev, playNext, seek]);
 
-  // Global keyboard shortcuts on desktop (Space to play/pause when not typing)
+  // Sync Spotify-style Discord Rich Presence on local Desktop Sonix.exe (track change, play/pause, duration load)
+  useEffect(() => {
+    if (!currentTrack) return;
+    reportDiscordRpc(currentTrack, currentTimeRef.current, duration, isPlaying);
+  }, [currentTrack, isPlaying, duration]);
+
+  // Global keyboard shortcuts on desktop (single Space handler to toggle active global track)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -766,12 +775,17 @@ export function useAudioPlayer(initialTracks: Track[]) {
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
           target.isContentEditable)
       ) {
         return;
       }
       if (e.code === 'Space') {
         e.preventDefault();
+        // Prevent focused buttons from also firing a click on Space keyup
+        if (target && target.tagName === 'BUTTON') {
+          target.blur();
+        }
         togglePlay();
       } else if (e.code === 'ArrowRight' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();

@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Disc3,
   Library,
   ListMusic,
   Loader2,
@@ -39,9 +40,10 @@ export const MobileBottomDock: React.FC<MobileBottomDockProps> = ({
   const progress = duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0;
 
   const tabs: { id: NavTab; label: string; icon: React.ReactNode }[] = [
-    { id: 'search', label: 'Search', icon: <Search className="w-[21px] h-[21px]" /> },
-    { id: 'library', label: 'Library', icon: <Library className="w-[21px] h-[21px]" /> },
-    { id: 'queue', label: 'Queue', icon: <ListMusic className="w-[21px] h-[21px]" /> },
+    { id: 'search', label: 'Search', icon: <Search className="w-[20px] h-[20px]" /> },
+    { id: 'library', label: 'Library', icon: <Library className="w-[20px] h-[20px]" /> },
+    { id: 'playlists', label: 'Playlists', icon: <Disc3 className="w-[20px] h-[20px]" /> },
+    { id: 'queue', label: 'Queue', icon: <ListMusic className="w-[20px] h-[20px]" /> },
   ];
 
   return (
@@ -120,9 +122,10 @@ export const MobileBottomDock: React.FC<MobileBottomDockProps> = ({
         aria-label="Mobile Navigation"
         className="backdrop-blur-md bg-black/70 border-t border-white/[0.08] pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="grid grid-cols-3 h-[56px]">
+        <div className="grid grid-cols-4 h-[56px]">
           {tabs.map((tab) => {
-            const isActive = activeTab === tab.id;
+            const isActive =
+              activeTab === tab.id || (tab.id === 'playlists' && activeTab === 'playlist');
             return (
               <button
                 key={tab.id}

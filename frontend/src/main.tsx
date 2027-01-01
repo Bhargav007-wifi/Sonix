@@ -1,6 +1,5 @@
 ﻿import './mobileApi';
 import './hideLanBadge';
-import './playlists';
 import './beatTheme';
 import React from 'react';
 import { createRoot } from 'react-dom/client';

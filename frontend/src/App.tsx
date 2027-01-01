@@ -1,17 +1,19 @@
 ﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, Server, WifiOff } from 'lucide-react';
 import { AddSongModal } from './components/AddSongModal';
+import { AddToPlaylistModal } from './components/AddToPlaylistModal';
 import { DesktopPlayerBar } from './components/DesktopPlayerBar';
 import { LibraryView } from './components/LibraryView';
 import { MobileBottomDock } from './components/MobileBottomDock';
 import { NowPlayingSheet } from './components/NowPlayingSheet';
+import { MobilePlaylistsDirectory, PlaylistView } from './components/PlaylistView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { QueueView } from './components/QueueView';
 import { SearchView } from './components/SearchView';
 import { ServerSettingsModal } from './components/ServerSettingsModal';
 import { Sidebar } from './components/Sidebar';
+import { PlayerProvider, usePlayer } from './context/PlayerContext';
 import { INITIAL_CATALOG } from './data/catalog';
-import { useAudioPlayer } from './hooks/useAudioPlayer';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   checkServerHealth,
@@ -26,13 +28,23 @@ import {
   loadCustomTracks,
   revokeAllCustomTrackUrls,
 } from './services/customTracksDb';
-import type { NavTab, ServerStatus, Track } from './types/music';
+import {
+  createPlaylistObject,
+  loadPlaylists,
+  savePlaylists,
+} from './services/playlistsStore';
+import type { NavTab, Playlist, ServerStatus, Track } from './types/music';
 
-export default function App() {
+function SonixShell() {
+  const player = usePlayer();
+
   const [activeTab, setActiveTab] = useState<NavTab>('library');
   const [libraryFilter, setLibraryFilter] = useState<'all' | 'liked'>('all');
   const [libraryTracks, setLibraryTracks] = useState<Track[]>(INITIAL_CATALOG);
   const [customTracks, setCustomTracks] = useState<Track[]>([]);
+  const [playlists, setPlaylists] = useState<Playlist[]>(() => loadPlaylists());
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
+  const [playlistModalTrack, setPlaylistModalTrack] = useState<Track | null>(null);
   const [addSongOpen, setAddSongOpen] = useState(false);
   const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
   const [serverModalOpen, setServerModalOpen] = useState(false);
@@ -49,20 +61,30 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const isOnline = useOnlineStatus();
 
-  const player = useAudioPlayer(INITIAL_CATALOG);
-
   const allLibraryTracks = useMemo(
     () => [...customTracks, ...libraryTracks],
     [customTracks, libraryTracks]
   );
 
-  // Hydrate custom local files & saved link tracks from IndexedDB on launch
+  // Persist playlists cleanly whenever they change
+  useEffect(() => {
+    savePlaylists(playlists);
+  }, [playlists]);
+
+  // Hydrate custom local files & saved link tracks from IndexedDB on launch,
+  // and rebind fresh blob URLs for any local uploads referenced inside playlists.
   useEffect(() => {
     let active = true;
     loadCustomTracks().then((tracks) => {
-      if (active && tracks.length > 0) {
-        setCustomTracks(tracks);
-      }
+      if (!active || tracks.length === 0) return;
+      setCustomTracks(tracks);
+      const byId = new Map(tracks.map((t) => [t.id, t]));
+      setPlaylists((prev) =>
+        prev.map((pl) => ({
+          ...pl,
+          tracks: pl.tracks.map((t) => byId.get(t.id) ?? t),
+        }))
+      );
     });
     return () => {
       active = false;
@@ -78,36 +100,38 @@ export default function App() {
     }, 2400);
   }, []);
 
-  const syncWithServer = useCallback(async (announce = false) => {
-    setServerStatus((prev) => ({
-      ...prev,
-      baseUrl: getApiBaseUrl(),
-      isCustom: Boolean(getSavedCustomHost()),
-      checking: true,
-    }));
+  const syncWithServer = useCallback(
+    async (announce = false) => {
+      setServerStatus((prev) => ({
+        ...prev,
+        baseUrl: getApiBaseUrl(),
+        isCustom: Boolean(getSavedCustomHost()),
+        checking: true,
+      }));
 
-    const health = await checkServerHealth();
-    setServerStatus({
-      baseUrl: health.baseUrl,
-      isCustom: Boolean(getSavedCustomHost()),
-      connected: health.connected,
-      checking: false,
-      latencyMs: health.latencyMs,
-      error: health.error,
-    });
+      const health = await checkServerHealth();
+      setServerStatus({
+        baseUrl: health.baseUrl,
+        isCustom: Boolean(getSavedCustomHost()),
+        connected: health.connected,
+        checking: false,
+        latencyMs: health.latencyMs,
+        error: health.error,
+      });
 
-    if (health.connected) {
-      const { tracks, fromServer } = await fetchLibraryTracks();
-      if (fromServer && tracks.length > 0) {
-        setLibraryTracks(tracks);
-        if (announce) showToast(`Connected to ${health.baseUrl}`);
+      if (health.connected) {
+        const { tracks, fromServer } = await fetchLibraryTracks();
+        if (fromServer && tracks.length > 0) {
+          setLibraryTracks(tracks);
+          if (announce) showToast(`Connected to ${health.baseUrl}`);
+        }
+      } else if (announce) {
+        showToast('Server unreachable — using built-in catalog');
       }
-    } else if (announce) {
-      showToast('Server unreachable â€” using built-in catalog');
-    }
-  }, [showToast]);
+    },
+    [showToast]
+  );
 
-  // Attempt automatic LAN server discovery on mount when on localhost/LAN or custom Server IP is configured
   useEffect(() => {
     if (shouldAttemptLanFetch()) {
       syncWithServer(false);
@@ -143,23 +167,96 @@ export default function App() {
     [player, showToast]
   );
 
-  const handleAddToPlaylist = useCallback(
-    (track: Track) => {
-      const fn = (window as any).__sonixAddTrackToPlaylist;
-      if (typeof fn === 'function') {
-        fn({
-          id: track.id,
-          title: track.title,
-          artist: track.artist,
-          cover: track.coverUrl,
-          duration: track.duration,
-        });
-      } else {
-        showToast('Open Playlists to save this song');
-      }
+  const handleOpenAddToPlaylist = useCallback((track: Track) => {
+    setPlaylistModalTrack(track);
+  }, []);
+
+  const handleCreatePlaylist = useCallback(
+    (name: string) => {
+      const created = createPlaylistObject(name);
+      setPlaylists((prev) => [created, ...prev]);
+      setSelectedPlaylistId(created.id);
+      setActiveTab('playlist');
+      showToast(`Created playlist "${created.name}"`);
     },
     [showToast]
   );
+
+  const handleAddTrackToPlaylist = useCallback(
+    (playlistId: string, track: Track) => {
+      let alreadyExisted = false;
+      let targetName = 'playlist';
+      setPlaylists((prev) =>
+        prev.map((pl) => {
+          if (pl.id !== playlistId) return pl;
+          targetName = pl.name;
+          if (pl.tracks.some((t) => t.id === track.id)) {
+            alreadyExisted = true;
+            return pl;
+          }
+          return { ...pl, tracks: [...pl.tracks, track] };
+        })
+      );
+      showToast(
+        alreadyExisted
+          ? `"${track.title}" is already in ${targetName}`
+          : `Added "${track.title}" to ${targetName}`
+      );
+    },
+    [showToast]
+  );
+
+  const handleCreatePlaylistAndAdd = useCallback(
+    (name: string, track: Track) => {
+      const created = createPlaylistObject(name);
+      created.tracks = [track];
+      setPlaylists((prev) => [created, ...prev]);
+      setSelectedPlaylistId(created.id);
+      showToast(`Added "${track.title}" to "${created.name}"`);
+    },
+    [showToast]
+  );
+
+  const handleRemoveTrackFromPlaylist = useCallback(
+    (playlistId: string, trackId: string) => {
+      setPlaylists((prev) =>
+        prev.map((pl) =>
+          pl.id === playlistId
+            ? { ...pl, tracks: pl.tracks.filter((t) => t.id !== trackId) }
+            : pl
+        )
+      );
+      showToast('Removed song from playlist');
+    },
+    [showToast]
+  );
+
+  const handleRenamePlaylist = useCallback(
+    (playlistId: string, nextName: string) => {
+      setPlaylists((prev) =>
+        prev.map((pl) => (pl.id === playlistId ? { ...pl, name: nextName } : pl))
+      );
+      showToast(`Renamed playlist to "${nextName}"`);
+    },
+    [showToast]
+  );
+
+  const handleDeletePlaylist = useCallback(
+    (playlistId: string) => {
+      setPlaylists((prev) => prev.filter((pl) => pl.id !== playlistId));
+      if (selectedPlaylistId === playlistId) {
+        setSelectedPlaylistId(null);
+        setActiveTab('library');
+      }
+      showToast('Deleted playlist');
+    },
+    [selectedPlaylistId, showToast]
+  );
+
+  const handleSelectPlaylist = useCallback((playlistId: string) => {
+    setSelectedPlaylistId(playlistId);
+    setActiveTab('playlist');
+  }, []);
 
   const handleShuffleAll = useCallback(
     (list: Track[]) => {
@@ -206,13 +303,18 @@ export default function App() {
     [showToast]
   );
 
+  const selectedPlaylist = useMemo(
+    () => playlists.find((pl) => pl.id === selectedPlaylistId) ?? null,
+    [playlists, selectedPlaylistId]
+  );
+
   const isCurrentLiked = player.currentTrack
     ? player.likedIds.has(player.currentTrack.id)
     : false;
 
   return (
     <div className="h-[100dvh] w-full flex flex-col bg-[#070709] text-zinc-100 overflow-hidden">
-      {/* Primary Workspace Row: 220px Desktop Sidebar + Fluid Scrollable Main */}
+      {/* Primary Workspace Row: Spotify-Style Left Sidebar + Fluid Scrollable Main */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         <Sidebar
           activeTab={activeTab}
@@ -221,13 +323,19 @@ export default function App() {
           likedCount={player.likedIds.size}
           libraryFilter={libraryFilter}
           onSelectLibraryFilter={setLibraryFilter}
+          playlists={playlists}
+          selectedPlaylistId={selectedPlaylistId}
+          currentTrackId={player.currentTrack?.id ?? null}
+          isPlaying={player.isPlaying}
+          onSelectPlaylist={handleSelectPlaylist}
+          onCreatePlaylist={handleCreatePlaylist}
           serverStatus={serverStatus}
           onOpenServerSettings={() => setServerModalOpen(true)}
           onImportFiles={handleOpenAddSong}
         />
 
         <main className="flex-1 min-w-0 h-full overflow-y-auto pulse-scroll">
-          {/* Mobile Header (scrolls with content to keep mobile sticky surface strictly under 15%) */}
+          {/* Mobile Header */}
           <header className="md:hidden flex items-center justify-between gap-3 px-4 pt-[calc(env(safe-area-inset-top)+12px)] pb-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <svg className="w-7 h-7 shrink-0" viewBox="0 0 40 40" fill="none" aria-hidden="true">
@@ -274,11 +382,11 @@ export default function App() {
             <PWAInstallButton compact />
           </div>
 
-          {/* Offline Notice Banner (only rendered when offline) */}
+          {/* Offline Notice Banner */}
           {!isOnline && (
             <div className="mx-4 md:mx-8 mt-2 md:mt-6 rounded-xl bg-amber-500/10 border border-amber-500/25 px-4 py-2.5 flex items-center gap-2.5 text-xs text-amber-200">
               <WifiOff className="w-4 h-4 shrink-0 text-amber-400" />
-              <span>Offline mode â€” local catalog and cached playback remain available.</span>
+              <span>Offline mode — local catalog and cached playback remain available.</span>
             </div>
           )}
 
@@ -299,7 +407,7 @@ export default function App() {
                 onToggleLike={player.toggleLike}
                 onPlayNext={handlePlayNext}
                 onAddToQueue={handleAddToQueue}
-                onAddToPlaylist={handleAddToPlaylist}
+                onAddToPlaylist={handleOpenAddToPlaylist}
                 onDeleteCustomTrack={handleDeleteCustomTrack}
                 onImportFiles={handleOpenAddSong}
               />
@@ -316,7 +424,39 @@ export default function App() {
                 onToggleLike={player.toggleLike}
                 onPlayNext={handlePlayNext}
                 onAddToQueue={handleAddToQueue}
-                onAddToPlaylist={handleAddToPlaylist}
+                onAddToPlaylist={handleOpenAddToPlaylist}
+              />
+            )}
+
+            {activeTab === 'playlist' && selectedPlaylist && (
+              <PlaylistView
+                playlist={selectedPlaylist}
+                currentTrackId={player.currentTrack?.id ?? null}
+                isPlaying={player.isPlaying}
+                isBuffering={player.isBuffering}
+                likedIds={player.likedIds}
+                onPlayTrack={player.playTrack}
+                onTogglePlay={player.togglePlay}
+                onPlayShuffleAll={handleShuffleAll}
+                onToggleLike={player.toggleLike}
+                onPlayNext={handlePlayNext}
+                onAddToQueue={handleAddToQueue}
+                onAddToPlaylist={handleOpenAddToPlaylist}
+                onRemoveTrack={handleRemoveTrackFromPlaylist}
+                onRenamePlaylist={handleRenamePlaylist}
+                onDeletePlaylist={handleDeletePlaylist}
+                onGoToSearch={() => setActiveTab('search')}
+              />
+            )}
+
+            {(activeTab === 'playlists' || (activeTab === 'playlist' && !selectedPlaylist)) && (
+              <MobilePlaylistsDirectory
+                playlists={playlists}
+                currentTrackId={player.currentTrack?.id ?? null}
+                isPlaying={player.isPlaying}
+                onSelectPlaylist={handleSelectPlaylist}
+                onCreatePlaylist={handleCreatePlaylist}
+                onDeletePlaylist={handleDeletePlaylist}
               />
             )}
 
@@ -337,7 +477,7 @@ export default function App() {
         </main>
       </div>
 
-      {/* Desktop Bottom Player Bar (>= 768px) */}
+      {/* Desktop Bottom Player Bar */}
       <DesktopPlayerBar
         currentTrack={player.currentTrack}
         isPlaying={player.isPlaying}
@@ -362,7 +502,7 @@ export default function App() {
         onOpenNowPlaying={() => setNowPlayingOpen(true)}
       />
 
-      {/* Mobile Compact Mini-Player + Glassy Bottom Navigation (< 768px) */}
+      {/* Mobile Compact Mini-Player + Bottom Nav */}
       <MobileBottomDock
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -376,7 +516,7 @@ export default function App() {
         onOpenNowPlaying={() => setNowPlayingOpen(true)}
       />
 
-      {/* GPU-Composited Full-Screen Now Playing Sheet */}
+      {/* Full-Screen Now Playing Sheet */}
       <NowPlayingSheet
         open={nowPlayingOpen}
         onClose={() => setNowPlayingOpen(false)}
@@ -405,7 +545,16 @@ export default function App() {
         onTracksAdded={handleCustomTracksAdded}
       />
 
-      {/* LAN Server IP Settings Modal */}
+      {/* Add Track to Playlist Modal */}
+      <AddToPlaylistModal
+        track={playlistModalTrack}
+        playlists={playlists}
+        onClose={() => setPlaylistModalTrack(null)}
+        onAddToPlaylist={handleAddTrackToPlaylist}
+        onCreateAndAdd={handleCreatePlaylistAndAdd}
+      />
+
+      {/* Server IP Settings Modal */}
       <ServerSettingsModal
         open={serverModalOpen}
         onClose={() => setServerModalOpen(false)}
@@ -415,7 +564,7 @@ export default function App() {
         onRetryConnection={() => syncWithServer(true)}
       />
 
-      {/* Subtle Non-Blocking Action Toast */}
+      {/* Non-Blocking Action Toast */}
       {toastMessage && (
         <div
           role="status"
@@ -426,5 +575,13 @@ export default function App() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <PlayerProvider initialTracks={INITIAL_CATALOG}>
+      <SonixShell />
+    </PlayerProvider>
   );
 }
