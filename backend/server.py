@@ -2,23 +2,28 @@
 import base64
 from contextlib import asynccontextmanager
 from difflib import SequenceMatcher
+import hashlib
 import html as html_lib
+import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import unicodedata
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 import yt_dlp
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 try:
@@ -70,6 +75,8 @@ app.add_middleware(
 # Caches
 SEARCH_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 TRACK_META_CACHE: Dict[str, Dict[str, Any]] = {}
+# Direct SoundCloud URL map for /api/resolve-url tracks (track_id -> soundcloud_url)
+DIRECT_SC_URL_MAP: Dict[str, str] = {}
 # video_id -> (ts, stream_target, headers, mime, resolver)
 # stream_target is either an https:// URL or "file:///tmp/sonix-sc-cache/..."
 STREAM_CACHE: Dict[str, Tuple[float, str, Dict[str, str], str, str]] = {}
@@ -122,7 +129,6 @@ BOT_CHECK_MARKERS = (
     "cookies are no longer valid",
 )
 
-# Canonical niche modifiers: (canonical_tag, regex)
 NICHE_MODIFIERS: List[Tuple[str, re.Pattern]] = [
     ("slowed", re.compile(r"\bslow(?:ed)?\b", re.IGNORECASE)),
     ("reverb", re.compile(r"\breverb(?:ed)?\b", re.IGNORECASE)),
@@ -145,7 +151,12 @@ PIPE_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 FEAT_RE = re.compile(r"[\(\[]?\b(?:feat\.?|ft\.?|featuring)\b[^)\]]*[\)\]]?", re.IGNORECASE)
+APOSTROPHE_RE = re.compile(r"['’‘`´]")
 NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
+CHANNEL_NOISE_SUFFIX_RE = re.compile(
+    r"\s*(?:-\s*topic|\barchive\b|\bofficial\b|\bvevo\b|\bmusic\b|\brecords\b|\brecordings\b)\s*",
+    re.IGNORECASE,
+)
 INDIAN_LABEL_RE = re.compile(
     r"\b(?:sony\s*music\s*india|t[\s-]?series|zee\s*music|tips\s*official|yrf|saregama|dharma|eros\s*now|speed\s*records|desi\s*music\s*factory)\b",
     re.IGNORECASE,
@@ -154,6 +165,16 @@ GENERIC_CHANNEL_RE = re.compile(
     r"\b(?:lyrics?|7clouds|syrebralvibes|trap nation|chill nation|proximity|vevo|topic|official|music|records|entertainment|audio|vibes|tv|sounds|eclairs|bagonly)\b",
     re.IGNORECASE,
 )
+
+YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
+SOUNDCLOUD_HOSTS = {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"}
+DIRECT_AUDIO_EXTS = (".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac", ".opus", ".mp4", ".webm")
+
+
+class ResolveUrlRequest(BaseModel):
+    url: str
+    title: Optional[str] = None
+    artist: Optional[str] = None
 
 
 class _YdlCaptureLogger:
@@ -178,12 +199,26 @@ def _is_auth_or_bot_error(text: str) -> bool:
 
 
 def _norm_text(text: str) -> str:
+    """Unescape HTML entities (e.g. &#039;), fold Unicode diacritics, strip apostrophes
+    without adding spaces ('don't' -> 'dont'), and normalize remaining punctuation."""
     clean = html_lib.unescape(text or "")
     clean = unicodedata.normalize("NFKD", clean).encode("ascii", "ignore").decode("ascii").lower()
-    # Normalize common variants ("reverbed" -> "reverb")
+    clean = APOSTROPHE_RE.sub("", clean)
     clean = re.sub(r"\breverbed\b", "reverb", clean)
     clean = NON_ALNUM_RE.sub(" ", clean)
     return " ".join(clean.split())
+
+
+def _clean_artist_name(artist: str) -> str:
+    """Strip YouTube channel noise like '- Topic', 'archive', 'official', 'VEVO', 'music', 'records'."""
+    raw = html_lib.unescape(artist or "").strip()
+    if not raw:
+        return ""
+    stripped = re.sub(r"\s*-\s*Topic$", "", raw, flags=re.IGNORECASE).strip()
+    stripped = re.sub(r"VEVO$", "", stripped, flags=re.IGNORECASE).strip()
+    cleaned = CHANNEL_NOISE_SUFFIX_RE.sub(" ", stripped)
+    cleaned = " ".join(cleaned.split()).strip(" -–—")
+    return cleaned or stripped
 
 
 def _extract_niche_tags(text: str) -> set:
@@ -204,8 +239,6 @@ def _strip_modifier_words(text: str) -> str:
 
 
 def _parse_track_metadata(raw_title: str, raw_artist: str) -> Dict[str, Any]:
-    """Parse real (artist, song_title, is_music_video, is_bollywood_pipe, niche_tags, artist_from_title)
-    from YouTube titles so random reupload channels (T1NO2W, Reo Soriano, BagOnly) never corrupt matching."""
     title = html_lib.unescape(raw_title or "").strip()
     uploader = html_lib.unescape(raw_artist or "").strip()
     is_music_video = bool(re.search(r"\b(?:official\s+)?(?:music\s+)?video\b|\bmv\b|\bm/v\b", title, re.IGNORECASE))
@@ -215,14 +248,12 @@ def _parse_track_metadata(raw_title: str, raw_artist: str) -> Dict[str, Any]:
     if "|" in title:
         raw_parts = [p.strip() for p in title.split("|") if p.strip()]
         title = raw_parts[0]
-        # Keep only meaningful non-noise pipe segments (drop "| Lyrics", "| Official Video", etc.)
         pipe_segments = [p for p in raw_parts[1:] if not PIPE_NOISE_RE.match(p)]
 
     cleaned_title = NOISE_BRACKET_RE.sub(" ", title)
     cleaned_title = re.sub(r"\s+", " ", cleaned_title).strip(" -–—")
 
-    cleaned_uploader = re.sub(r"\s*-\s*Topic$", "", uploader, flags=re.IGNORECASE).strip()
-    cleaned_uploader = re.sub(r"VEVO$", "", cleaned_uploader, flags=re.IGNORECASE).strip()
+    cleaned_uploader = _clean_artist_name(uploader)
     is_indian_label = bool(INDIAN_LABEL_RE.search(uploader))
 
     parsed_artist = ""
@@ -230,7 +261,6 @@ def _parse_track_metadata(raw_title: str, raw_artist: str) -> Dict[str, Any]:
     artist_from_title = False
     is_bollywood_format = False
 
-    # Split "Artist - Song" (or "Song - Artist" if uploader matches right side, or Bollywood "Song - Movie | Cast | Singers")
     for sep in (" - ", " – ", " — "):
         if sep in cleaned_title:
             left, right = cleaned_title.split(sep, 1)
@@ -240,27 +270,22 @@ def _parse_track_metadata(raw_title: str, raw_artist: str) -> Dict[str, Any]:
                 norm_right = _norm_text(right)
                 norm_up = _norm_text(cleaned_uploader)
                 if is_indian_label or len(pipe_segments) >= 2:
-                    # Bollywood official upload: "Kesariya - Brahmāstra | Ranbir Kapoor | Pritam | Arijit Singh"
                     song_title = left
                     parsed_artist = ""
                     is_bollywood_format = True
-                elif norm_up and not GENERIC_CHANNEL_RE.search(cleaned_uploader) and (norm_right == norm_up or norm_up in norm_right) and norm_left != norm_up:
-                    # "Song - Artist" format where right side matches uploader ("Blinding Lights - The Weeknd" by "The Weeknd")
+                elif norm_up and not GENERIC_CHANNEL_RE.search(uploader) and (norm_right == norm_up or norm_up in norm_right) and norm_left != norm_up:
                     song_title = left
-                    parsed_artist = right
+                    parsed_artist = _clean_artist_name(right)
                     artist_from_title = True
                 else:
-                    # Standard Western/indie YouTube format: "Thekidszn - Impulsive (Lyrics)"
-                    parsed_artist = left
+                    parsed_artist = _clean_artist_name(left)
                     song_title = right
                     artist_from_title = True
                 break
 
     if not parsed_artist and not is_bollywood_format:
-        # No " - " separator in title -> use uploader as artist
         parsed_artist = cleaned_uploader
 
-    # Clean featured credits out of song_title for base title comparison, but retain featured artist names as hints
     feat_match = FEAT_RE.search(song_title)
     feat_artists = feat_match.group(0) if feat_match else ""
     song_title = FEAT_RE.sub(" ", song_title).strip(" -–—()[]")
@@ -268,12 +293,15 @@ def _parse_track_metadata(raw_title: str, raw_artist: str) -> Dict[str, Any]:
 
     base_title = _strip_modifier_words(song_title) or song_title
     raw_context = " ".join(x for x in (raw_title, raw_artist, " ".join(pipe_segments), feat_artists) if x)
+    first_artist_word = parsed_artist.split()[0] if parsed_artist else ""
 
     return {
         "song_title": song_title,
         "base_title": base_title,
         "artist": parsed_artist,
+        "first_artist_word": first_artist_word,
         "uploader": cleaned_uploader,
+        "raw_uploader": uploader,
         "artist_from_title": artist_from_title,
         "is_bollywood": is_bollywood_format,
         "pipe_hints": " ".join(pipe_segments),
@@ -296,24 +324,25 @@ def _string_similarity(a: str, b: str) -> float:
 
 
 def _artist_match_score(target_artist: str, cand_artist_names: List[str], cand_all_artists_str: str) -> float:
-    """Strict artist matching against candidate primary/featured artists. Returns 0.0..1.0."""
     nt = _norm_text(target_artist)
     if not nt:
         return 0.0
     best = 0.0
     for name in cand_artist_names:
-        nn = _norm_text(name)
-        if not nn:
-            continue
-        if nt == nn:
-            return 1.0
-        # Handle slight spacing differences like "thekidszn" vs "the kid szn"
-        if nt.replace(" ", "") == nn.replace(" ", ""):
-            return 0.98
-        seq = SequenceMatcher(None, nt, nn).ratio()
-        if seq > best:
-            best = seq
-    # Also check multi-artist strings (e.g., "The Weeknd" inside "The Weeknd, Daft Punk")
+        nn = _norm_text(_clean_artist_name(name))
+        nn_raw = _norm_text(name)
+        for cand_n in (nn, nn_raw):
+            if not cand_n:
+                continue
+            if nt == cand_n:
+                return 1.0
+            if nt.replace(" ", "") == cand_n.replace(" ", ""):
+                return 0.98
+            if len(nt) >= 4 and (f" {nt} " in f" {cand_n} " or f" {cand_n} " in f" {nt} "):
+                best = max(best, 0.92)
+            seq = SequenceMatcher(None, nt, cand_n).ratio()
+            if seq > best:
+                best = seq
     na = _norm_text(cand_all_artists_str)
     if nt in na.split() or (len(nt) >= 4 and f" {nt} " in f" {na} "):
         best = max(best, 0.95)
@@ -359,7 +388,7 @@ async def _fetch_oembed_meta(video_id: str) -> Tuple[str, str]:
         )
         if resp.status_code == 200:
             data = resp.json()
-            return str(data.get("title") or ""), str(data.get("author_name") or "")
+            return html_lib.unescape(str(data.get("title") or "")), html_lib.unescape(str(data.get("author_name") or ""))
     except Exception:
         pass
     return "", ""
@@ -372,11 +401,11 @@ async def _get_track_meta(
     duration: Optional[int],
 ) -> Tuple[str, str, int]:
     meta = TRACK_META_CACHE.get(video_id) or {}
-    raw_title = (title or meta.get("title") or "").strip()
-    raw_artist = (artist or meta.get("artist") or "").strip()
+    raw_title = html_lib.unescape((title or meta.get("title") or "").strip())
+    raw_artist = html_lib.unescape((artist or meta.get("artist") or "").strip())
     target_dur = duration if (duration is not None and duration > 0) else int(meta.get("duration") or 0)
 
-    if not raw_title:
+    if not raw_title and not video_id.startswith("sc_"):
         oe_title, oe_artist = await _fetch_oembed_meta(video_id)
         if oe_title:
             raw_title = oe_title
@@ -391,11 +420,8 @@ async def _get_track_meta(
 
 
 async def _fetch_saavn_candidates(client: httpx.AsyncClient, query: str) -> List[Dict[str, Any]]:
-    """Fetch normalized JioSaavn candidates from Mumbai-region mirror first (un-geo-filtered full catalog),
-    falling back to direct jiosaavn.com/api.php if the mirror is unavailable."""
     normalized: List[Dict[str, Any]] = []
 
-    # Source A: Mumbai-region JioSaavn JSON API (returns full Western + Indian 320kbps catalog from Render US)
     try:
         resp = await client.get(
             "https://jiosavan-api-with-playlist.vercel.app/api/search/songs",
@@ -410,7 +436,6 @@ async def _fetch_saavn_candidates(client: httpx.AsyncClient, query: str) -> List
                     continue
                 dl_list = item.get("downloadUrl") or []
                 urls: List[str] = []
-                # Prefer highest quality (320kbps -> 160kbps -> 96kbps)
                 for dl in reversed(dl_list):
                     if isinstance(dl, dict) and dl.get("url"):
                         u = str(dl["url"])
@@ -423,7 +448,7 @@ async def _fetch_saavn_candidates(client: httpx.AsyncClient, query: str) -> List
                 for key in ("primary", "featured", "all"):
                     for a in artists_obj.get(key) or []:
                         if isinstance(a, dict) and a.get("name"):
-                            artist_names.append(str(a["name"]))
+                            artist_names.append(html_lib.unescape(str(a["name"])))
                 normalized.append({
                     "title": html_lib.unescape(str(item.get("name") or "")),
                     "artist_names": list(dict.fromkeys(artist_names)),
@@ -437,7 +462,6 @@ async def _fetch_saavn_candidates(client: httpx.AsyncClient, query: str) -> List
     if normalized:
         return normalized
 
-    # Source B: Direct jiosaavn.com/api.php + DES-ECB decryption
     if _DES_CIPHER is None:
         return []
     try:
@@ -479,8 +503,10 @@ async def _fetch_saavn_candidates(client: httpx.AsyncClient, query: str) -> List
         for key in ("primary_artists", "featured_artists", "artists"):
             for a in artist_map.get(key) or []:
                 if isinstance(a, dict) and a.get("name"):
-                    artist_names.append(str(a["name"]))
-        all_artist_str = " ".join(artist_names + [str(item.get("subtitle") or ""), str(more.get("music") or "")])
+                    artist_names.append(html_lib.unescape(str(a["name"])))
+        all_artist_str = html_lib.unescape(
+            " ".join(artist_names + [str(item.get("subtitle") or ""), str(more.get("music") or "")])
+        )
         normalized.append({
             "title": html_lib.unescape(str(item.get("title") or "")),
             "artist_names": list(dict.fromkeys(artist_names)),
@@ -499,7 +525,7 @@ async def _resolve_jiosaavn(
     target_dur: int,
 ) -> Optional[Tuple[str, Dict[str, str], str, str]]:
     """STRICT 3-gate JioSaavn resolver:
-    1. Title similarity >= 0.85
+    1. Title similarity >= 0.85 (apostrophes & HTML entities normalized)
     2. Artist match >= 0.75 (never match on title alone!)
     3. Duration within +-12s (or +-75s only for explicit Official Music Videos with >=0.92 title & >=0.90 artist)
     """
@@ -511,6 +537,7 @@ async def _resolve_jiosaavn(
     song_title = parsed["song_title"]
     base_title = parsed["base_title"]
     target_artist = parsed["artist"]
+    first_artist_word = parsed["first_artist_word"]
     is_music_video = parsed["is_music_video"]
     is_bollywood = parsed["is_bollywood"]
     req_niche: set = parsed["niche_tags"]
@@ -519,10 +546,13 @@ async def _resolve_jiosaavn(
     if not song_title:
         return None
 
+    norm_song_q = _norm_text(song_title)
     queries: List[str] = []
     if target_artist:
         queries.append(f"{song_title} {target_artist}")
-        if base_title.lower() != song_title.lower():
+        if first_artist_word and first_artist_word.lower() != target_artist.lower():
+            queries.append(f"{norm_song_q} {first_artist_word}")
+        elif base_title.lower() != song_title.lower():
             queries.append(f"{base_title} {target_artist}")
     elif is_bollywood and parsed["pipe_hints"]:
         hint_words = " ".join(parsed["pipe_hints"].split()[:5])
@@ -538,11 +568,10 @@ async def _resolve_jiosaavn(
     for query in queries[:2]:
         candidates_list = await _fetch_saavn_candidates(client, query)
         for cand in candidates_list:
-            cand_title_raw = cand["title"]
+            cand_title_raw = html_lib.unescape(cand["title"])
             cand_title_no_from = re.sub(r"\s*\(From\s+[^)]+\)", "", cand_title_raw, flags=re.IGNORECASE).strip()
             cand_niche = _extract_niche_tags(cand_title_no_from)
 
-            # Gate 0: Strict modifier/niche parity
             if req_niche:
                 if not (req_niche & cand_niche):
                     continue
@@ -560,7 +589,6 @@ async def _resolve_jiosaavn(
                 if re.search(r"\b(?:tribute|lullaby|ringtone|piano|guitar|lo-?fi|karaoke|ambient)\b", cand_title_raw, re.IGNORECASE):
                     continue
 
-            # Gate 1: Strict Title Match (>= 0.85)
             cand_base_title = _strip_modifier_words(cand_title_no_from) or cand_title_no_from
             title_sim = max(
                 _string_similarity(song_title, cand_title_no_from),
@@ -569,7 +597,6 @@ async def _resolve_jiosaavn(
             if title_sim < 0.85:
                 continue
 
-            # Gate 2: Strict Artist Match (>= 0.75) — NEVER match on title alone!
             artist_names: List[str] = cand["artist_names"]
             all_artist_str: str = cand["all_artist_str"]
 
@@ -586,7 +613,6 @@ async def _resolve_jiosaavn(
             if artist_sim < 0.75:
                 continue
 
-            # Gate 3: Strict Duration Match (+-12s; allow up to +-75s ONLY for explicit Official Music Videos with >=0.92 title & >=0.90 artist)
             cand_dur = int(cand["duration"] or 0)
             dur_diff = abs(target_dur - cand_dur) if (target_dur > 0 and cand_dur > 0) else 0
             if target_dur > 0 and cand_dur > 0:
@@ -643,8 +669,6 @@ def _prune_sc_cache() -> None:
 
 
 async def _assemble_hls_to_file(video_id: str, m3u8_url: str, headers: Dict[str, str], ext: str) -> Optional[Tuple[Path, str]]:
-    """Fetch SoundCloud VOD HLS manifest (fMP4 init.mp4 + .m4s segments, or raw .mp3 segments)
-    concurrently and assemble into a seekable audio/mp4 or audio/mpeg file for HTTP 206 serving."""
     client = HTTP_CLIENT
     if client is None:
         return None
@@ -696,23 +720,75 @@ async def _assemble_hls_to_file(video_id: str, m3u8_url: str, headers: Dict[str,
         return None
 
 
+def _extract_sc_url_formats_sync(sc_url: str, allow_preview: bool = False) -> Optional[Tuple[str, Dict[str, str], str, bool, bool]]:
+    """Extract best format from a specific SoundCloud track URL.
+    Returns (url, headers, ext, is_hls, is_preview)."""
+    full_opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "check_formats": False,
+        "socket_timeout": 15,
+        "cachedir": "/tmp/yt-dlp-cache",
+    }
+    try:
+        with yt_dlp.YoutubeDL(full_opts) as ydl:
+            full = ydl.extract_info(sc_url, download=False)
+        if not full:
+            return None
+        all_fmts = [f for f in (full.get("formats") or []) if f.get("url")]
+        non_preview = [f for f in all_fmts if "preview" not in (f.get("format_id") or "").lower()]
+
+        for pool, is_prev in ((non_preview, False), (all_fmts if allow_preview else [], True)):
+            if not pool:
+                continue
+            prog = [
+                f for f in pool
+                if (f.get("protocol") or "").lower().startswith("http")
+                and "m3u8" not in (f.get("protocol") or "").lower()
+                and (f.get("ext") or "").lower() in ("mp3", "m4a", "mp4")
+            ]
+            if prog:
+                prog.sort(key=lambda f: ((f.get("ext") in ("m4a", "mp4")), f.get("abr") or 0), reverse=True)
+                best = prog[0]
+                ext = (best.get("ext") or "mp3").lower()
+                headers = dict(best.get("http_headers") or full.get("http_headers") or {})
+                return best["url"], headers, ext, False, is_prev
+
+            hls = [
+                f for f in pool
+                if "m3u8" in (f.get("protocol") or "").lower()
+                and (f.get("ext") or "").lower() in ("m4a", "mp4", "mp3", "aac")
+            ]
+            if hls:
+                hls.sort(key=lambda f: ((f.get("ext") in ("m4a", "mp4")), f.get("abr") or 0), reverse=True)
+                best = hls[0]
+                ext = (best.get("ext") or "m4a").lower()
+                headers = dict(best.get("http_headers") or full.get("http_headers") or {})
+                return best["url"], headers, ext, True, is_prev
+    except Exception as exc:
+        logger.warning("SoundCloud direct extract failed for %s: %s", sc_url, exc)
+    return None
+
+
 def _sc_search_and_pick_sync(
     raw_title: str,
     raw_artist: str,
     target_dur: int,
-) -> Optional[Tuple[str, Dict[str, str], str, bool]]:
-    """Search SoundCloud via yt-dlp scsearch (cookie-free), score strictly on title/artist/niche/duration,
-    skip 30s Go+ previews when full-length exists, and return (url, headers, ext, is_hls)."""
+    allow_exact_preview: bool = False,
+) -> Optional[Tuple[str, Dict[str, str], str, bool, bool]]:
+    """Search SoundCloud via scsearch8 with dual queries ('{title} {artist}' and '{title}')
+    so full-length fan/underground uploads are found even when official Go+ uploads are 30s previews."""
     parsed = _parse_track_metadata(raw_title, raw_artist)
     song_title = parsed["song_title"]
     base_title = parsed["base_title"]
     target_artist = parsed["artist"]
+    first_artist_word = parsed["first_artist_word"]
     req_niche: set = parsed["niche_tags"]
 
     if not song_title:
         return None
 
-    # Build clean SoundCloud search query (keep requested modifiers like "slowed reverb")
     mod_words = " ".join(
         w for tag, w in (
             ("slowed", "slowed"),
@@ -725,10 +801,15 @@ def _sc_search_and_pick_sync(
         )
         if tag in req_niche
     )
-    if target_artist and not GENERIC_CHANNEL_RE.search(target_artist):
-        sc_query = f"{target_artist} {base_title} {mod_words}".strip()
-    else:
-        sc_query = f"{song_title} {mod_words}".strip()
+
+    norm_base = _norm_text(base_title)
+    sc_queries: List[str] = []
+    if target_artist and not GENERIC_CHANNEL_RE.search(parsed["raw_uploader"] or target_artist):
+        sc_queries.append(f"{norm_base} {first_artist_word or target_artist} {mod_words}".strip())
+    elif target_artist:
+        sc_queries.append(f"{norm_base} {target_artist} {mod_words}".strip())
+    sc_queries.append(f"{norm_base} {mod_words}".strip())
+    sc_queries = list(dict.fromkeys(q for q in sc_queries if q))
 
     flat_opts: Dict[str, Any] = {
         "quiet": True,
@@ -738,150 +819,110 @@ def _sc_search_and_pick_sync(
         "socket_timeout": 12,
         "cachedir": "/tmp/yt-dlp-cache",
     }
-    try:
-        with yt_dlp.YoutubeDL(flat_opts) as ydl:
-            info = ydl.extract_info(f"scsearch8:{sc_query}", download=False)
-        entries = (info or {}).get("entries") or []
-    except Exception as exc:
-        logger.warning("SoundCloud scsearch failed for '%s': %s", sc_query, exc)
-        return None
 
-    if not entries:
-        return None
+    norm_artist = _norm_text(target_artist) if target_artist else ""
+    full_scored: List[Tuple[float, Dict[str, Any]]] = []
+    preview_scored: List[Tuple[float, Dict[str, Any]]] = []
+    seen_urls = set()
 
-    norm_artist = _norm_text(target_artist) if (target_artist and not GENERIC_CHANNEL_RE.search(target_artist)) else ""
-    scored: List[Tuple[float, Dict[str, Any]]] = []
-
-    for entry in entries:
-        if not isinstance(entry, dict) or not entry.get("url"):
-            continue
-        etitle = str(entry.get("title") or "")
-        euploader = str(entry.get("uploader") or "")
-        edur = float(entry.get("duration") or 0)
-        eniche = _extract_niche_tags(etitle)
-        combined_norm = _norm_text(f"{etitle} {euploader}")
-
-        # Skip 30-second Go+ previews when we know the real song is full-length
-        is_preview_len = edur > 0 and edur <= 35.0 and (target_dur == 0 or target_dur >= 55)
-        if is_preview_len:
-            continue
-
-        # Niche keyword parity: if user requested slowed/reverb/remix/sped_up/instrumental, require it!
-        if req_niche:
-            if "slowed" in req_niche and "slowed" not in eniche:
-                continue
-            if "sped_up" in req_niche and "sped_up" not in eniche:
-                continue
-            if "nightcore" in req_niche and "nightcore" not in eniche:
-                continue
-            if "instrumental" in req_niche and "instrumental" not in eniche:
-                continue
-            if "remix" in req_niche and "remix" not in eniche:
-                continue
-            # If user asked for slowed+reverb, avoid unrelated remixes unless remix was also requested
-            if "remix" not in req_niche and "remix" in eniche:
-                continue
-        else:
-            # Original track requested -> skip slowed/nightcore/sped_up/remix/cover/instrumental
-            if eniche & {"slowed", "reverb", "sped_up", "nightcore", "remix", "instrumental", "cover", "8d", "mashup"}:
-                continue
-
-        # Title match against SoundCloud title (strip artist prefix from SC title if present)
-        sc_clean_title = _strip_modifier_words(etitle)
-        if norm_artist:
-            sc_clean_title_no_artist = re.sub(re.escape(target_artist), " ", sc_clean_title, flags=re.IGNORECASE).strip(" -–—|")
-        else:
-            sc_clean_title_no_artist = sc_clean_title
-
-        title_sim = max(
-            _string_similarity(base_title, sc_clean_title),
-            _string_similarity(base_title, sc_clean_title_no_artist),
-            _string_similarity(song_title, etitle),
-        )
-        # Also allow base_title words all appearing in SoundCloud title
-        bt_words = [w for w in _norm_text(base_title).split() if len(w) > 1]
-        et_norm = _norm_text(etitle)
-        if bt_words and all(w in et_norm.split() for w in bt_words):
-            title_sim = max(title_sim, 0.88)
-
-        if title_sim < 0.72:
-            continue
-
-        # Artist check: if artist is known from title ("Thekidszn - Impulsive"), require it in SC title or uploader
-        artist_sim = 0.75
-        if norm_artist:
-            artist_sim = _artist_match_score(target_artist, [euploader, etitle], combined_norm)
-            if artist_sim < 0.72 and norm_artist.replace(" ", "") not in combined_norm.replace(" ", ""):
-                continue
-            artist_sim = max(artist_sim, 0.90)
-
-        # Duration check (slightly wider tolerance for slowed/reverb fan edits)
-        dur_bonus = 0.0
-        if target_dur > 0 and edur > 0:
-            diff = abs(target_dur - edur)
-            max_diff = 45 if req_niche else 25
-            if diff > max_diff:
-                continue
-            dur_bonus = 0.15 if diff <= 12 else 0.05
-
-        niche_bonus = 0.10 if (req_niche and req_niche.issubset(eniche)) else 0.0
-        score = (title_sim * 0.55) + (artist_sim * 0.35) + dur_bonus + niche_bonus
-        scored.append((score, entry))
-
-    if not scored:
-        return None
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    full_opts: Dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "check_formats": False,
-        "socket_timeout": 15,
-        "cachedir": "/tmp/yt-dlp-cache",
-    }
-
-    for score, entry in scored[:3]:
+    for sc_query in sc_queries[:2]:
         try:
-            with yt_dlp.YoutubeDL(full_opts) as ydl:
-                full = ydl.extract_info(entry["url"], download=False)
-            if not full:
-                continue
-            fmts = [f for f in (full.get("formats") or []) if f.get("url") and "preview" not in (f.get("format_id") or "").lower()]
-            if not fmts:
-                continue
-
-            # 1. Prefer direct progressive HTTP mp3/m4a first (zero assembly, instant HTTP 206!)
-            prog = [
-                f for f in fmts
-                if (f.get("protocol") or "").lower().startswith("http")
-                and "m3u8" not in (f.get("protocol") or "").lower()
-                and (f.get("ext") or "").lower() in ("mp3", "m4a", "mp4")
-            ]
-            if prog:
-                prog.sort(key=lambda f: ((f.get("ext") in ("m4a", "mp4")), f.get("abr") or 0), reverse=True)
-                best = prog[0]
-                ext = (best.get("ext") or "mp3").lower()
-                headers = dict(best.get("http_headers") or full.get("http_headers") or {})
-                logger.info("SoundCloud progressive match: '%s' (%s, score=%.2f)", entry.get("title"), ext, score)
-                return best["url"], headers, ext, False
-
-            # 2. Otherwise pick highest-bitrate HLS AAC (fMP4) or HLS MP3 to assemble cleanly
-            hls = [
-                f for f in fmts
-                if "m3u8" in (f.get("protocol") or "").lower()
-                and (f.get("ext") or "").lower() in ("m4a", "mp4", "mp3", "aac")
-            ]
-            if hls:
-                hls.sort(key=lambda f: ((f.get("ext") in ("m4a", "mp4")), f.get("abr") or 0), reverse=True)
-                best = hls[0]
-                ext = (best.get("ext") or "m4a").lower()
-                headers = dict(best.get("http_headers") or full.get("http_headers") or {})
-                logger.info("SoundCloud HLS match: '%s' (%s, score=%.2f)", entry.get("title"), best.get("format_id"), score)
-                return best["url"], headers, ext, True
+            with yt_dlp.YoutubeDL(flat_opts) as ydl:
+                info = ydl.extract_info(f"scsearch8:{sc_query}", download=False)
+            entries = (info or {}).get("entries") or []
         except Exception as exc:
-            logger.warning("SoundCloud extract failed for %s: %s", entry.get("url"), exc)
+            logger.warning("SoundCloud scsearch failed for '%s': %s", sc_query, exc)
             continue
+
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("url") or entry["url"] in seen_urls:
+                continue
+            seen_urls.add(entry["url"])
+            etitle = html_lib.unescape(str(entry.get("title") or ""))
+            euploader = html_lib.unescape(str(entry.get("uploader") or ""))
+            edur = float(entry.get("duration") or 0)
+            eniche = _extract_niche_tags(etitle)
+            combined_norm = _norm_text(f"{etitle} {euploader}")
+
+            if req_niche:
+                if "slowed" in req_niche and "slowed" not in eniche:
+                    continue
+                if "sped_up" in req_niche and "sped_up" not in eniche:
+                    continue
+                if "nightcore" in req_niche and "nightcore" not in eniche:
+                    continue
+                if "instrumental" in req_niche and "instrumental" not in eniche:
+                    continue
+                if "remix" in req_niche and "remix" not in eniche:
+                    continue
+                if "remix" not in req_niche and "remix" in eniche:
+                    continue
+            else:
+                if eniche & {"slowed", "reverb", "sped_up", "nightcore", "remix", "instrumental", "cover", "8d", "mashup"}:
+                    continue
+
+            sc_clean_title = _strip_modifier_words(etitle)
+            sc_clean_no_artist = (
+                re.sub(re.escape(target_artist), " ", sc_clean_title, flags=re.IGNORECASE).strip(" -–—|")
+                if target_artist
+                else sc_clean_title
+            )
+            title_sim = max(
+                _string_similarity(base_title, sc_clean_title),
+                _string_similarity(base_title, sc_clean_no_artist),
+                _string_similarity(song_title, etitle),
+            )
+            bt_words = [w for w in _norm_text(base_title).split() if len(w) > 1]
+            et_words = _norm_text(etitle).split()
+            if bt_words and all(w in et_words for w in bt_words):
+                title_sim = max(title_sim, 0.88)
+
+            if title_sim < 0.78:
+                continue
+
+            artist_sim = 0.75
+            if norm_artist:
+                artist_sim = _artist_match_score(target_artist, [euploader, etitle], combined_norm)
+                if artist_sim < 0.72 and norm_artist.replace(" ", "") not in combined_norm.replace(" ", ""):
+                    continue
+                artist_sim = max(artist_sim, 0.90)
+
+            is_preview_len = edur > 0 and edur <= 35.0 and (target_dur == 0 or target_dur >= 55)
+            if is_preview_len:
+                if title_sim >= 0.90 and artist_sim >= 0.85:
+                    preview_scored.append((title_sim * 0.55 + artist_sim * 0.45, entry))
+                continue
+
+            dur_bonus = 0.0
+            if target_dur > 0 and edur > 0:
+                diff = abs(target_dur - edur)
+                max_diff = 45 if req_niche else 25
+                if diff > max_diff:
+                    continue
+                dur_bonus = 0.15 if diff <= 12 else 0.05
+
+            niche_bonus = 0.10 if (req_niche and req_niche.issubset(eniche)) else 0.0
+            score = (title_sim * 0.55) + (artist_sim * 0.35) + dur_bonus + niche_bonus
+            full_scored.append((score, entry))
+
+        # Stop after first query if we already found a high-confidence full-length SoundCloud match
+        if full_scored and max(s for s, _ in full_scored) >= 0.92:
+            break
+
+    full_scored.sort(key=lambda x: x[0], reverse=True)
+    for score, entry in full_scored[:3]:
+        picked = _extract_sc_url_formats_sync(entry["url"], allow_preview=False)
+        if picked:
+            logger.info("SoundCloud full match: '%s' (score=%.2f)", entry.get("title"), score)
+            return picked
+
+    if allow_exact_preview and preview_scored:
+        preview_scored.sort(key=lambda x: x[0], reverse=True)
+        for score, entry in preview_scored[:2]:
+            picked = _extract_sc_url_formats_sync(entry["url"], allow_preview=True)
+            if picked:
+                logger.info("SoundCloud exact preview fallback: '%s' (score=%.2f)", entry.get("title"), score)
+                return picked
 
     return None
 
@@ -891,22 +932,120 @@ async def _resolve_soundcloud(
     raw_title: str,
     raw_artist: str,
     target_dur: int,
+    allow_exact_preview: bool = False,
 ) -> Optional[Tuple[str, Dict[str, str], str, str]]:
-    if not raw_title:
-        return None
-    picked = await asyncio.to_thread(_sc_search_and_pick_sync, raw_title, raw_artist, target_dur)
+    # Direct SoundCloud track added via POST /api/resolve-url
+    direct_sc = DIRECT_SC_URL_MAP.get(video_id)
+    if direct_sc:
+        picked = await asyncio.to_thread(_extract_sc_url_formats_sync, direct_sc, True)
+    else:
+        if not raw_title:
+            return None
+        picked = await asyncio.to_thread(_sc_search_and_pick_sync, raw_title, raw_artist, target_dur, allow_exact_preview)
+
     if not picked:
         return None
-    url, headers, ext, is_hls = picked
+    url, headers, ext, is_hls, is_preview = picked
+    tag = "preview" if is_preview else ("hls" if is_hls else "progressive")
     if not is_hls:
         mime = "audio/mp4" if ext in ("m4a", "mp4") else "audio/mpeg"
-        return url, headers, mime, f"soundcloud:progressive-{ext}"
+        return url, headers, mime, f"soundcloud:{tag}-{ext}"
 
     assembled = await _assemble_hls_to_file(video_id, url, headers, ext)
     if not assembled:
         return None
     out_path, mime = assembled
-    return f"file://{out_path}", {}, mime, f"soundcloud:hls-{out_path.suffix.lstrip('.')}"
+    return f"file://{out_path}", {}, mime, f"soundcloud:{tag}-{out_path.suffix.lstrip('.')}"
+
+
+async def _resolve_audius(
+    video_id: str,
+    raw_title: str,
+    raw_artist: str,
+    target_dur: int,
+) -> Optional[Tuple[str, Dict[str, str], str, str]]:
+    """Cookie-free Audius fallback for underground/electronic/TikTok tracks (strict title+artist+duration)."""
+    client = HTTP_CLIENT
+    if client is None or not raw_title:
+        return None
+
+    parsed = _parse_track_metadata(raw_title, raw_artist)
+    song_title = parsed["song_title"]
+    base_title = parsed["base_title"]
+    target_artist = parsed["artist"]
+    req_niche: set = parsed["niche_tags"]
+
+    if not song_title or not target_artist:
+        return None
+
+    query = f"{_norm_text(song_title)} {parsed['first_artist_word'] or target_artist}".strip()
+    try:
+        resp = await client.get(
+            "https://discoveryprovider.audius.co/v1/tracks/search",
+            params={"query": query, "app_name": "sonix"},
+            headers={"User-Agent": YT_DESKTOP_UA, "Accept": "application/json"},
+            timeout=6.0,
+        )
+        if resp.status_code != 200:
+            return None
+        items = resp.json().get("data") or []
+    except Exception as exc:
+        logger.warning("Audius search failed for '%s': %s", query, exc)
+        return None
+
+    best_score = 0.0
+    best_id: Optional[str] = None
+    best_title = ""
+
+    for item in items[:10]:
+        if not isinstance(item, dict) or not item.get("id") or not item.get("is_streamable", True):
+            continue
+        ctitle = html_lib.unescape(str(item.get("title") or ""))
+        user = item.get("user") or {}
+        cuser = html_lib.unescape(str(user.get("name") or ""))
+        chandle = html_lib.unescape(str(user.get("handle") or ""))
+        cdur = int(item.get("duration") or 0)
+        cniche = _extract_niche_tags(ctitle)
+
+        if req_niche:
+            if not (req_niche & cniche):
+                continue
+        elif cniche & {"slowed", "reverb", "sped_up", "nightcore", "remix", "instrumental", "cover", "8d", "mashup"}:
+            continue
+
+        title_sim = max(
+            _string_similarity(song_title, ctitle),
+            _string_similarity(base_title, _strip_modifier_words(ctitle)),
+        )
+        if title_sim < 0.85:
+            continue
+
+        artist_sim = _artist_match_score(target_artist, [cuser, chandle, ctitle], f"{cuser} {chandle} {ctitle}")
+        if artist_sim < 0.75:
+            continue
+
+        if target_dur > 0 and cdur > 0 and abs(target_dur - cdur) > 15:
+            continue
+
+        score = title_sim * 0.55 + artist_sim * 0.45
+        if score > best_score:
+            best_score = score
+            best_id = str(item["id"])
+            best_title = ctitle
+
+    if not best_id:
+        return None
+
+    stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{best_id}/stream?app_name=sonix"
+    try:
+        probe = await client.head(stream_url, headers={"User-Agent": YT_DESKTOP_UA}, timeout=6.0)
+        if probe.status_code in (200, 206, 302, 307):
+            final_url = str(probe.url) if probe.status_code in (200, 206) else stream_url
+            logger.info("Resolved %s via audius (score=%.2f, matched='%s')", video_id, best_score, best_title)
+            return final_url, {"User-Agent": YT_DESKTOP_UA}, "audio/mpeg", "audius:stream"
+    except Exception:
+        pass
+    return None
 
 
 def _base_ydl_opts(
@@ -1023,30 +1162,56 @@ async def _do_resolve(
     artist: Optional[str] = None,
     duration: Optional[int] = None,
 ) -> Tuple[str, Dict[str, str], str, str]:
+    # Direct SoundCloud URL resolved via /api/resolve-url
+    if video_id in DIRECT_SC_URL_MAP:
+        sc = await _resolve_soundcloud(video_id, title or "", artist or "", duration or 0, allow_exact_preview=True)
+        if sc is not None:
+            stream_target, headers, mime, resolver = sc
+            STREAM_CACHE[video_id] = (time.time(), stream_target, headers, mime, resolver)
+            return stream_target, headers, mime, resolver
+        raise RuntimeError("SoundCloud direct track extraction failed")
+
     raw_title, raw_artist, target_dur = await _get_track_meta(video_id, title, artist, duration)
 
-    # 1. Primary: Strict JioSaavn 320kbps M4A (zero cookies, zero bot checks, strict title+artist+duration)
+    # 1. Primary: Strict JioSaavn 320kbps M4A (zero cookies, strict title+artist+duration)
     saavn = await _resolve_jiosaavn(video_id, raw_title, raw_artist, target_dur)
     if saavn is not None:
         stream_target, headers, mime, resolver = saavn
         STREAM_CACHE[video_id] = (time.time(), stream_target, headers, mime, resolver)
         return stream_target, headers, mime, resolver
 
-    # 2. Fallback #2: SoundCloud (yt-dlp scsearch — cookie-free, works for underground/slowed+reverb/remixes)
-    sc = await _resolve_soundcloud(video_id, raw_title, raw_artist, target_dur)
+    # 2. Fallback #2: SoundCloud full-length (yt-dlp scsearch8, dual queries, fMP4/MP3 Range support)
+    sc = await _resolve_soundcloud(video_id, raw_title, raw_artist, target_dur, allow_exact_preview=False)
     if sc is not None:
         stream_target, headers, mime, resolver = sc
         STREAM_CACHE[video_id] = (time.time(), stream_target, headers, mime, resolver)
         return stream_target, headers, mime, resolver
 
-    # 3. Fallback #3: YouTube (yt-dlp + bgutil Deno PO token provider, serialized)
+    # 3. Fallback #3: Audius (free, cookie-free underground/electronic catalog)
+    audius = await _resolve_audius(video_id, raw_title, raw_artist, target_dur)
+    if audius is not None:
+        stream_target, headers, mime, resolver = audius
+        STREAM_CACHE[video_id] = (time.time(), stream_target, headers, mime, resolver)
+        return stream_target, headers, mime, resolver
+
+    # 4. Fallback #4: YouTube (yt-dlp + bgutil Deno PO token provider, serialized)
+    yt_err = ""
     async with EXTRACT_SEM:
         try:
             stream_url, headers, mime, resolver = await asyncio.to_thread(_extract_youtube_sync, video_id)
             STREAM_CACHE[video_id] = (time.time(), stream_url, headers, mime, resolver)
             return stream_url, headers, mime, resolver
         except Exception as exc:
-            raise RuntimeError(f"All resolvers failed (JioSaavn strict miss, SoundCloud miss, YouTube: {str(exc)[:240]})")
+            yt_err = str(exc)[:220]
+
+    # 5. Last-resort fallback: if SoundCloud has an exact artist+title Go+ track when YouTube is blocked
+    sc_prev = await _resolve_soundcloud(video_id, raw_title, raw_artist, target_dur, allow_exact_preview=True)
+    if sc_prev is not None:
+        stream_target, headers, mime, resolver = sc_prev
+        STREAM_CACHE[video_id] = (time.time(), stream_target, headers, mime, resolver)
+        return stream_target, headers, mime, resolver
+
+    raise RuntimeError(f"All resolvers failed (JioSaavn miss, SoundCloud miss, Audius miss, YouTube: {yt_err})")
 
 
 async def resolve_audio(
@@ -1059,8 +1224,8 @@ async def resolve_audio(
     if title or artist:
         existing = TRACK_META_CACHE.get(video_id) or {}
         TRACK_META_CACHE[video_id] = {
-            "title": title or existing.get("title") or "",
-            "artist": artist or existing.get("artist") or "",
+            "title": html_lib.unescape(title or existing.get("title") or ""),
+            "artist": html_lib.unescape(artist or existing.get("artist") or ""),
             "duration": duration if (duration is not None and duration > 0) else existing.get("duration", 0),
         }
 
@@ -1087,15 +1252,168 @@ async def resolve_audio(
             INFLIGHT_RESOLVES.pop(video_id, None)
 
 
+def _validate_public_http_url(raw_url: str) -> Tuple[str, str, str]:
+    """Strict SSRF guard: only allow public http/https URLs (no loopback/private/link-local/metadata IPs).
+    Returns (cleaned_url, lowercase_host, path)."""
+    cleaned = (raw_url or "").strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Only valid http:// or https:// URLs are allowed.")
+    host = parsed.hostname.lower().rstrip(".")
+    if host in ("localhost", "ip6-localhost") or host.endswith((".local", ".internal", ".localhost")):
+        raise HTTPException(status_code=400, detail="Private or local hosts are not permitted.")
+
+    # Reject literal private/loopback/link-local IPs
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if not ip_obj.is_global:
+            raise HTTPException(status_code=400, detail="Private IP addresses are not permitted.")
+    except ValueError:
+        # Domain name — verify DNS doesn't resolve to private/loopback/link-local space
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+            for info in infos:
+                addr = info[4][0]
+                ip_obj = ipaddress.ip_address(addr)
+                if not ip_obj.is_global:
+                    raise HTTPException(status_code=400, detail="Target host resolves to a non-public IP address.")
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=400, detail="Could not resolve hostname.")
+
+    return cleaned, host, parsed.path or ""
+
+
+def _extract_youtube_id(url: str, host: str, path: str) -> Optional[str]:
+    parsed = urlparse(url)
+    if host == "youtu.be":
+        vid = path.strip("/").split("/")[0]
+        return vid if re.match(r"^[A-Za-z0-9_-]{11}$", vid) else None
+    qs = parse_qs(parsed.query)
+    if "v" in qs and qs["v"]:
+        vid = qs["v"][0]
+        if re.match(r"^[A-Za-z0-9_-]{11}$", vid):
+            return vid
+    m = re.match(r"^/(?:shorts|embed|live)/([A-Za-z0-9_-]{11})", path)
+    if m:
+        return m.group(1)
+    return None
+
+
+@app.post("/resolve-url")
+@app.post("/api/resolve-url")
+async def resolve_url_endpoint(body: ResolveUrlRequest):
+    cleaned_url, host, path = _validate_public_http_url(body.url)
+    custom_title = (body.title or "").strip()
+    custom_artist = (body.artist or "").strip()
+
+    # 1. YouTube URL
+    if host in YOUTUBE_HOSTS:
+        vid = _extract_youtube_id(cleaned_url, host, path)
+        if not vid:
+            raise HTTPException(status_code=400, detail="Could not extract YouTube video ID from URL.")
+        oe_title, oe_artist = await _fetch_oembed_meta(vid)
+        title = custom_title or oe_title or f"YouTube Track ({vid})"
+        artist = custom_artist or _clean_artist_name(oe_artist) or "YouTube"
+        duration = 0
+        thumbnail = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+        TRACK_META_CACHE[vid] = {"title": title, "artist": artist, "duration": duration}
+        qs = f"title={quote(title)}&artist={quote(artist)}"
+        return {
+            "id": vid,
+            "title": title,
+            "artist": artist,
+            "thumbnail": thumbnail,
+            "duration": duration,
+            "source_url": cleaned_url,
+            "stream_url": f"/api/stream/{vid}?{qs}",
+            "kind": "youtube",
+        }
+
+    # 2. SoundCloud URL
+    if host in SOUNDCLOUD_HOSTS:
+        def _resolve_sc_meta() -> Dict[str, Any]:
+            opts: Dict[str, Any] = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "check_formats": False,
+                "socket_timeout": 15,
+                "cachedir": "/tmp/yt-dlp-cache",
+            }
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(cleaned_url, download=False) or {}
+
+        try:
+            info = await asyncio.to_thread(_resolve_sc_meta)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not resolve SoundCloud link: {str(exc)[:140]}")
+
+        sc_id = str(info.get("id") or hashlib.sha1(cleaned_url.encode()).hexdigest()[:12])
+        track_id = f"sc_{sc_id}"
+        title = custom_title or html_lib.unescape(str(info.get("title") or "SoundCloud Track"))
+        artist = custom_artist or html_lib.unescape(str(info.get("uploader") or "SoundCloud"))
+        duration = int(info.get("duration") or 0)
+        thumbnail = str(info.get("thumbnail") or "")
+        canonical_sc = str(info.get("webpage_url") or cleaned_url)
+        DIRECT_SC_URL_MAP[track_id] = canonical_sc
+        TRACK_META_CACHE[track_id] = {"title": title, "artist": artist, "duration": duration}
+        qs = f"title={quote(title)}&artist={quote(artist)}&duration={duration}"
+        return {
+            "id": track_id,
+            "title": title,
+            "artist": artist,
+            "thumbnail": thumbnail,
+            "duration": duration,
+            "source_url": canonical_sc,
+            "stream_url": f"/api/stream/{track_id}?{qs}",
+            "kind": "soundcloud",
+        }
+
+    # 3. Direct audio URL (.mp3 / .m4a / .wav / .ogg / .flac / .aac / Content-Type: audio/*)
+    is_audio_ext = path.lower().endswith(DIRECT_AUDIO_EXTS)
+    is_audio_mime = False
+    if not is_audio_ext and HTTP_CLIENT is not None:
+        try:
+            probe = await HTTP_CLIENT.head(cleaned_url, headers={"User-Agent": YT_DESKTOP_UA}, timeout=6.0)
+            ct = (probe.headers.get("content-type") or "").lower()
+            is_audio_mime = ct.startswith("audio/")
+        except Exception:
+            is_audio_mime = False
+
+    if not (is_audio_ext or is_audio_mime):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported URL. Paste a YouTube link, SoundCloud link, or direct audio file URL (.mp3, .m4a, .wav, .ogg, .flac).",
+        )
+
+    filename = Path(path).stem or "Custom Audio"
+    parsed_name = re.sub(r"[_%20]+", " ", filename).strip()
+    track_id = f"url_{hashlib.sha1(cleaned_url.encode()).hexdigest()[:12]}"
+    title = custom_title or parsed_name
+    artist = custom_artist or "Direct Audio"
+    return {
+        "id": track_id,
+        "title": title,
+        "artist": artist,
+        "thumbnail": "",
+        "duration": 0,
+        "source_url": cleaned_url,
+        "stream_url": cleaned_url,
+        "kind": "direct",
+    }
+
+
 def _extract_yt_text(obj: Any) -> str:
     if not isinstance(obj, dict):
         return ""
     simple = obj.get("simpleText")
     if isinstance(simple, str):
-        return simple.strip()
+        return html_lib.unescape(simple.strip())
     runs = obj.get("runs")
     if isinstance(runs, list):
-        return "".join(str(r.get("text", "")) for r in runs if isinstance(r, dict)).strip()
+        return html_lib.unescape("".join(str(r.get("text", "")) for r in runs if isinstance(r, dict)).strip())
     return ""
 
 
@@ -1301,7 +1619,6 @@ async def proxy_audio(
             last_err = f"extract failed: {exc}"
             break
 
-        # Serve locally assembled SoundCloud fMP4/MP3 with exact HTTP 206 byte ranges
         if stream_target.startswith("file://"):
             local_path = Path(stream_target[7:])
             if local_path.is_file() and local_path.stat().st_size > 0:
@@ -1420,8 +1737,8 @@ async def search(q: str = Query(..., min_length=1), limit: int = Query(15, ge=1,
                 cover = thumbs[-1].get("url", "") if thumbs else (item.get("thumbnail") or "")
                 t = {
                     "id": item.get("id"),
-                    "title": item.get("title") or "Untitled",
-                    "artist": item.get("uploader") or item.get("channel") or "Unknown",
+                    "title": html_lib.unescape(item.get("title") or "Untitled"),
+                    "artist": html_lib.unescape(item.get("uploader") or item.get("channel") or "Unknown"),
                     "duration": item.get("duration") or 0,
                     "cover": cover,
                 }

@@ -12,7 +12,9 @@ interface SearchViewProps {
   likedIds: Set<string>;
   onPlayTrack: (track: Track, contextList?: Track[]) => void;
   onToggleLike: (trackId: string) => void;
+  onPlayNext: (track: Track) => void;
   onAddToQueue: (track: Track) => void;
+  onAddToPlaylist: (track: Track) => void;
 }
 
 export const SearchView: React.FC<SearchViewProps> = ({
@@ -23,7 +25,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
   likedIds,
   onPlayTrack,
   onToggleLike,
+  onPlayNext,
   onAddToQueue,
+  onAddToPlaylist,
 }) => {
   const [query, setQuery] = useState('');
   const [selectedGenre, setSelectedGenre] = useState<string>('All');
@@ -164,7 +168,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
               isLiked={likedIds.has(track.id)}
               onPlay={() => onPlayTrack(track, results)}
               onToggleLike={() => onToggleLike(track.id)}
+              onPlayNext={() => onPlayNext(track)}
               onAddToQueue={() => onAddToQueue(track)}
+              onAddToPlaylist={() => onAddToPlaylist(track)}
             />
           ))}
         </div>

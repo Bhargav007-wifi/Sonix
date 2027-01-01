@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { FolderPlus, Play, Shuffle } from 'lucide-react';
+import { Play, Plus, Shuffle, Upload } from 'lucide-react';
 import type { Track } from '../types/music';
 import { formatTime } from '../utils/format';
 import { CoverArt } from './CoverArt';
@@ -7,6 +7,7 @@ import { TrackRow } from './TrackRow';
 
 interface LibraryViewProps {
   tracks: Track[];
+  customTracks: Track[];
   filter: 'all' | 'liked';
   onChangeFilter: (filter: 'all' | 'liked') => void;
   currentTrackId: string | null;
@@ -16,12 +17,16 @@ interface LibraryViewProps {
   onPlayTrack: (track: Track, contextList?: Track[]) => void;
   onPlayShuffleAll: (list: Track[]) => void;
   onToggleLike: (trackId: string) => void;
+  onPlayNext: (track: Track) => void;
   onAddToQueue: (track: Track) => void;
+  onAddToPlaylist: (track: Track) => void;
+  onDeleteCustomTrack: (trackId: string) => void;
   onImportFiles: () => void;
 }
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
   tracks,
+  customTracks,
   filter,
   onChangeFilter,
   currentTrackId,
@@ -31,15 +36,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onPlayTrack,
   onPlayShuffleAll,
   onToggleLike,
+  onPlayNext,
   onAddToQueue,
+  onAddToPlaylist,
+  onDeleteCustomTrack,
   onImportFiles,
 }) => {
   const visibleTracks = useMemo(() => {
     if (filter === 'liked') {
-      return tracks.filter((t) => likedIds.has(t.id));
+      return [...customTracks, ...tracks].filter((t) => likedIds.has(t.id));
     }
     return tracks;
-  }, [tracks, filter, likedIds]);
+  }, [tracks, customTracks, filter, likedIds]);
 
   // Distinct albums for the horizontal / grid showcase
   const albums = useMemo(() => {
@@ -124,9 +132,85 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <Shuffle className="w-4 h-4 text-zinc-300" />
                   <span>Shuffle</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={onImportFiles}
+                  className="min-h-[44px] px-4 rounded-xl bg-gradient-to-r from-cyan-500/20 to-purple-500/25 border border-cyan-300/35 text-cyan-100 text-sm font-semibold inline-flex items-center gap-2 hover:border-cyan-300/60 active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4 text-cyan-300" />
+                  <span>Add Song</span>
+                </button>
               </div>
             </div>
           </div>
+        </section>
+      )}
+
+      {/* My Uploads / Custom Section (IndexedDB Persistent) */}
+      {filter === 'all' && (
+        <section aria-label="My Uploads and Custom Songs">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+            <div className="flex items-center gap-2.5">
+              <h2 className="text-lg font-semibold text-white tracking-tight">
+                My Uploads / Custom
+              </h2>
+              <span className="text-xs font-mono tabular-nums text-cyan-300/80">
+                {customTracks.length} {customTracks.length === 1 ? 'song' : 'songs'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onImportFiles}
+              className="min-h-[38px] px-3.5 rounded-xl bg-gradient-to-r from-cyan-500/20 to-purple-500/25 border border-cyan-300/30 text-cyan-100 text-xs font-semibold inline-flex items-center gap-1.5 hover:border-cyan-300/55 active:scale-95 transition-all cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5 text-cyan-300" />
+              <span>Add Song</span>
+            </button>
+          </div>
+
+          {customTracks.length === 0 ? (
+            <button
+              type="button"
+              onClick={onImportFiles}
+              className="w-full rounded-2xl border border-dashed border-white/[0.12] bg-white/[0.025] hover:bg-white/[0.045] hover:border-cyan-300/35 p-5 flex items-center justify-between gap-4 text-left transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-3.5 min-w-0">
+                <span className="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-400/20 to-purple-500/25 border border-white/15 flex items-center justify-center shrink-0">
+                  <Upload className="w-4 h-4 text-cyan-200" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-white truncate">
+                    Import local MP3/M4A files or paste any link
+                  </div>
+                  <div className="text-xs text-zinc-400 truncate mt-0.5">
+                    Saved offline on your device via IndexedDB — plays instantly anytime
+                  </div>
+                </div>
+              </div>
+              <span className="text-xs font-semibold text-cyan-300 shrink-0">+ Add</span>
+            </button>
+          ) : (
+            <div className="rounded-2xl bg-white/[0.025] border border-cyan-300/15 divide-y divide-white/[0.04] p-1">
+              {customTracks.map((track, idx) => (
+                <TrackRow
+                  key={track.id}
+                  track={track}
+                  index={idx}
+                  isCurrent={track.id === currentTrackId}
+                  isPlaying={isPlaying}
+                  isBuffering={isBuffering}
+                  isLiked={likedIds.has(track.id)}
+                  onPlay={() => onPlayTrack(track, customTracks)}
+                  onToggleLike={() => onToggleLike(track.id)}
+                  onPlayNext={() => onPlayNext(track)}
+                  onAddToQueue={() => onAddToQueue(track)}
+                  onAddToPlaylist={() => onAddToPlaylist(track)}
+                  onRemove={() => onDeleteCustomTrack(track.id)}
+                  removeLabel="Delete custom song"
+                />
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -221,11 +305,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             <button
               type="button"
               onClick={onImportFiles}
-              className="md:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-white/[0.05] border border-white/[0.07] text-zinc-300 active:scale-95 transition-transform cursor-pointer"
-              aria-label="Import local audio files"
-              title="Import audio"
+              className="md:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-gradient-to-r from-cyan-500/20 to-purple-500/25 border border-cyan-300/30 text-cyan-200 active:scale-95 transition-transform cursor-pointer"
+              aria-label="Add Song"
+              title="Add Song"
             >
-              <FolderPlus className="w-[18px] h-[18px]" />
+              <Plus className="w-[18px] h-[18px]" />
             </button>
           </div>
         </div>
@@ -257,7 +341,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 isLiked={likedIds.has(track.id)}
                 onPlay={() => onPlayTrack(track, visibleTracks)}
                 onToggleLike={() => onToggleLike(track.id)}
+                onPlayNext={() => onPlayNext(track)}
                 onAddToQueue={() => onAddToQueue(track)}
+                onAddToPlaylist={() => onAddToPlaylist(track)}
               />
             ))}
           </div>

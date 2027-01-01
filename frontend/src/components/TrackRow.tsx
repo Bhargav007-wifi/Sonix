@@ -1,5 +1,5 @@
 import React from 'react';
-import { Heart, ListPlus, Loader2, Pause, Play, Trash2 } from 'lucide-react';
+import { Heart, ListEnd, ListMusic, ListPlus, Loader2, Pause, Play, Trash2 } from 'lucide-react';
 import type { Track } from '../types/music';
 import { formatTime } from '../utils/format';
 import { CoverArt } from './CoverArt';
@@ -13,8 +13,11 @@ interface TrackRowProps {
   isLiked: boolean;
   onPlay: () => void;
   onToggleLike: () => void;
+  onPlayNext?: () => void;
   onAddToQueue?: () => void;
+  onAddToPlaylist?: () => void;
   onRemove?: () => void;
+  removeLabel?: string;
 }
 
 export const TrackRow: React.FC<TrackRowProps> = ({
@@ -26,8 +29,11 @@ export const TrackRow: React.FC<TrackRowProps> = ({
   isLiked,
   onPlay,
   onToggleLike,
+  onPlayNext,
   onAddToQueue,
+  onAddToPlaylist,
   onRemove,
+  removeLabel = 'Remove from queue',
 }) => {
   return (
     <div
@@ -120,11 +126,23 @@ export const TrackRow: React.FC<TrackRowProps> = ({
           <Heart className={`w-[18px] h-[18px] ${isLiked ? 'fill-current' : ''}`} />
         </button>
 
+        {onPlayNext && (
+          <button
+            type="button"
+            onClick={onPlayNext}
+            className="min-w-[40px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-500 hover:text-cyan-300 active:scale-90 transition-transform cursor-pointer"
+            aria-label={`Play ${track.title} next`}
+            title="Play next"
+          >
+            <ListEnd className="w-[17px] h-[17px]" />
+          </button>
+        )}
+
         {onAddToQueue && (
           <button
             type="button"
             onClick={onAddToQueue}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-500 hover-text-bright active:scale-90 transition-transform cursor-pointer"
+            className="min-w-[40px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-500 hover-text-bright active:scale-90 transition-transform cursor-pointer"
             aria-label={`Add ${track.title} to queue`}
             title="Add to queue"
           >
@@ -132,13 +150,25 @@ export const TrackRow: React.FC<TrackRowProps> = ({
           </button>
         )}
 
+        {onAddToPlaylist && (
+          <button
+            type="button"
+            onClick={onAddToPlaylist}
+            className="min-w-[40px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-500 hover:text-purple-300 active:scale-90 transition-transform cursor-pointer"
+            aria-label={`Add ${track.title} to playlist`}
+            title="Add to playlist"
+          >
+            <ListMusic className="w-[17px] h-[17px]" />
+          </button>
+        )}
+
         {onRemove && (
           <button
             type="button"
             onClick={onRemove}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-500 hover:text-rose-400 active:scale-90 transition-transform cursor-pointer"
-            aria-label={`Remove ${track.title} from queue`}
-            title="Remove from queue"
+            className="min-w-[40px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-500 hover:text-rose-400 active:scale-90 transition-transform cursor-pointer"
+            aria-label={`${removeLabel}: ${track.title}`}
+            title={removeLabel}
           >
             <Trash2 className="w-[18px] h-[18px]" />
           </button>

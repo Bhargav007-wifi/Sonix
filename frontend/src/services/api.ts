@@ -322,3 +322,59 @@ export function getStreamUrl(track: Track): string {
   }
   return `${getApiBaseUrl()}${buildStreamPath(track.id, track.title, track.artist, track.duration)}`;
 }
+
+export interface ResolvedUrlResult {
+  id: string;
+  title: string;
+  artist: string;
+  thumbnail: string;
+  duration: number;
+  source_url: string;
+  stream_url: string;
+  kind: 'youtube' | 'soundcloud' | 'direct';
+}
+
+export async function resolveTrackUrlApi(
+  url: string,
+  title?: string,
+  artist?: string
+): Promise<ResolvedUrlResult> {
+  const baseUrl = getApiBaseUrl();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch(`${baseUrl}/api/resolve-url`, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        url: url.trim(),
+        title: title?.trim() || undefined,
+        artist: artist?.trim() || undefined,
+      }),
+    });
+
+    const text = await response.text();
+    let parsed: any = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+
+    if (!response.ok) {
+      throw new Error(parsed?.detail || `Could not resolve link (HTTP ${response.status})`);
+    }
+
+    const data = parsed as ResolvedUrlResult;
+    return {
+      ...data,
+      stream_url: resolveRemoteUrl(baseUrl, data.stream_url),
+    };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}

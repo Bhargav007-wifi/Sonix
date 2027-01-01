@@ -1,9 +1,9 @@
 ﻿import React from 'react';
 import {
-  FolderPlus,
   Heart,
   Library,
   ListMusic,
+  Plus,
   Search,
   Server,
 } from 'lucide-react';
@@ -123,10 +123,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           onClick={onImportFiles}
-          className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-sm font-medium text-zinc-400 hover-surface hover-text-bright transition-colors duration-150 cursor-pointer whitespace-nowrap"
+          className="w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-sm font-semibold text-cyan-200 bg-gradient-to-r from-cyan-500/15 to-purple-500/20 border border-cyan-300/25 hover:border-cyan-300/45 transition-colors duration-150 cursor-pointer whitespace-nowrap"
         >
-          <FolderPlus className="w-[18px] h-[18px] text-zinc-400" />
-          <span>Add Audio Files</span>
+          <Plus className="w-[18px] h-[18px] text-cyan-300" />
+          <span>Add Song</span>
         </button>
       </div>
 

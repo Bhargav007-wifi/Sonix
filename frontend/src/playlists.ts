@@ -66,9 +66,34 @@
 
   const trackCatalog = new Map<string, Track>();
   let currentTrack: Track | null = null;
+  let pendingAddTrack: Track | null = null;
   let activeAudioEl: HTMLAudioElement | null = null;
   let activeQueue: Track[] = [];
   let activeQueueIndex = -1;
+
+  (window as any).__sonixAddTrackToPlaylist = (raw: {
+    id: string;
+    title: string;
+    artist: string;
+    cover?: string;
+    duration?: number;
+  }) => {
+    if (!raw?.id) return;
+    const t: Track = {
+      id: String(raw.id),
+      title: String(raw.title || "Untitled Track"),
+      artist: String(raw.artist || "Unknown Artist"),
+      cover: String(raw.cover || ""),
+      duration: Number(raw.duration || 0),
+    };
+    trackCatalog.set(t.id, t);
+    pendingAddTrack = t;
+    document.getElementById("sonix-theme-panel")?.classList.remove("open");
+    activeTab = "mine";
+    selectedPlaylistId = null;
+    drawer.classList.add("open");
+    renderDrawer();
+  };
 
   const origFetch = window.fetch.bind(window);
   window.fetch = async (...args: Parameters<typeof fetch>) => {
@@ -623,6 +648,27 @@
 
     // MY PLAYLISTS TAB
     if (activeTab === "mine") {
+      if (pendingAddTrack) {
+        const pick = pendingAddTrack;
+        const banner = document.createElement("div");
+        banner.className = "sx-card";
+        banner.style.borderColor = "rgba(34,211,238,0.45)";
+        banner.style.background = "rgba(34,211,238,0.09)";
+        banner.innerHTML = `
+          <div class="sx-row">
+            <span style="font-weight:700;color:#a5f3fc;font-size:11px;">Add to a playlist:</span>
+            <button id="sx-cancel-pick" class="sx-btn" style="padding:2px 6px;">✕</button>
+          </div>
+          <div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${pick.title}</div>
+          <div style="font-size:10px;color:#a1a1aa;">${pick.artist} · Tap any playlist below to add</div>
+        `;
+        banner.querySelector("#sx-cancel-pick")?.addEventListener("click", () => {
+          pendingAddTrack = null;
+          renderDrawer();
+        });
+        body.appendChild(banner);
+      }
+
       const createBox = document.createElement("div");
       createBox.className = "sx-card";
       createBox.innerHTML = `
@@ -640,6 +686,8 @@
         const name = (createBox.querySelector("#sx-new-name") as HTMLInputElement).value.trim();
         const isPub = (createBox.querySelector("#sx-new-pub") as HTMLInputElement).checked;
         if (!name) return;
+        const initialTracks = pendingAddTrack ? [pendingAddTrack] : [];
+        pendingAddTrack = null;
         const pl: Playlist = {
           id: "pl_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
           name,
@@ -648,7 +696,7 @@
           is_public: isPub,
           collab_code: makeInviteCode(),
           collaborators: [],
-          tracks: [],
+          tracks: initialTracks,
           created_at: new Date().toISOString(),
         };
         selectedPlaylistId = pl.id;
@@ -698,7 +746,20 @@
             ${pl.tracks.length} songs · ${isOwnerOf(pl) ? "Owner" : "Collaborator"}
           </div>
         `;
-        card.addEventListener("click", () => { selectedPlaylistId = pl.id; renderDrawer(); });
+        card.addEventListener("click", () => {
+          if (pendingAddTrack) {
+            const pick = pendingAddTrack;
+            pendingAddTrack = null;
+            if (!pl.tracks.some((x) => x.id === pick.id)) {
+              savePlaylist({ ...pl, tracks: [...pl.tracks, pick] });
+            }
+            selectedPlaylistId = pl.id;
+            renderDrawer();
+            return;
+          }
+          selectedPlaylistId = pl.id;
+          renderDrawer();
+        });
         body.appendChild(card);
       });
     } else {
@@ -722,7 +783,20 @@
               ${pl.tracks.length} songs ${pl.collaborators.length ? `· ${pl.collaborators.length} collab` : ""}
             </div>
           `;
-          card.addEventListener("click", () => { selectedPlaylistId = pl.id; renderDrawer(); });
+          card.addEventListener("click", () => {
+          if (pendingAddTrack) {
+            const pick = pendingAddTrack;
+            pendingAddTrack = null;
+            if (!pl.tracks.some((x) => x.id === pick.id)) {
+              savePlaylist({ ...pl, tracks: [...pl.tracks, pick] });
+            }
+            selectedPlaylistId = pl.id;
+            renderDrawer();
+            return;
+          }
+          selectedPlaylistId = pl.id;
+          renderDrawer();
+        });
           body.appendChild(card);
         });
       }

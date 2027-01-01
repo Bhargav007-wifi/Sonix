@@ -1,5 +1,6 @@
-﻿import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Server, WifiOff } from 'lucide-react';
+﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Plus, Server, WifiOff } from 'lucide-react';
+import { AddSongModal } from './components/AddSongModal';
 import { DesktopPlayerBar } from './components/DesktopPlayerBar';
 import { LibraryView } from './components/LibraryView';
 import { MobileBottomDock } from './components/MobileBottomDock';
@@ -20,12 +21,19 @@ import {
   setSavedCustomHost,
   shouldAttemptLanFetch,
 } from './services/api';
+import {
+  deleteCustomTrack,
+  loadCustomTracks,
+  revokeAllCustomTrackUrls,
+} from './services/customTracksDb';
 import type { NavTab, ServerStatus, Track } from './types/music';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('library');
   const [libraryFilter, setLibraryFilter] = useState<'all' | 'liked'>('all');
   const [libraryTracks, setLibraryTracks] = useState<Track[]>(INITIAL_CATALOG);
+  const [customTracks, setCustomTracks] = useState<Track[]>([]);
+  const [addSongOpen, setAddSongOpen] = useState(false);
   const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
   const [serverModalOpen, setServerModalOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -38,11 +46,29 @@ export default function App() {
     error: null,
   });
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const isOnline = useOnlineStatus();
 
   const player = useAudioPlayer(INITIAL_CATALOG);
+
+  const allLibraryTracks = useMemo(
+    () => [...customTracks, ...libraryTracks],
+    [customTracks, libraryTracks]
+  );
+
+  // Hydrate custom local files & saved link tracks from IndexedDB on launch
+  useEffect(() => {
+    let active = true;
+    loadCustomTracks().then((tracks) => {
+      if (active && tracks.length > 0) {
+        setCustomTracks(tracks);
+      }
+    });
+    return () => {
+      active = false;
+      revokeAllCustomTrackUrls();
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -109,6 +135,32 @@ export default function App() {
     [player, showToast]
   );
 
+  const handlePlayNext = useCallback(
+    (track: Track) => {
+      player.playNextInQueue(track);
+      showToast(`Playing "${track.title}" next`);
+    },
+    [player, showToast]
+  );
+
+  const handleAddToPlaylist = useCallback(
+    (track: Track) => {
+      const fn = (window as any).__sonixAddTrackToPlaylist;
+      if (typeof fn === 'function') {
+        fn({
+          id: track.id,
+          title: track.title,
+          artist: track.artist,
+          cover: track.coverUrl,
+          duration: track.duration,
+        });
+      } else {
+        showToast('Open Playlists to save this song');
+      }
+    },
+    [showToast]
+  );
+
   const handleShuffleAll = useCallback(
     (list: Track[]) => {
       if (list.length === 0) return;
@@ -122,39 +174,36 @@ export default function App() {
     [player]
   );
 
-  const handleTriggerFileImport = useCallback(() => {
-    fileInputRef.current?.click();
+  const handleOpenAddSong = useCallback(() => {
+    setAddSongOpen(true);
   }, []);
 
-  const handleFilesSelected = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      const files = Array.from(e.target.files ?? []);
-      if (files.length === 0) return;
-
-      const imported: Track[] = files.map((file, i) => {
-        const cleanName = file.name.replace(/\.[^/.]+$/, '');
-        const blobUrl = URL.createObjectURL(file);
-        return {
-          id: `device-${Date.now()}-${i}`,
-          title: cleanName,
-          artist: 'Local Device Audio',
-          album: 'Imported Files',
-          duration: 180,
-          coverUrl: INITIAL_CATALOG[i % INITIAL_CATALOG.length].coverUrl,
-          genre: 'Local File',
-          year: new Date().getFullYear(),
-          bitrate: file.name.split('.').pop()?.toUpperCase() ?? 'AUDIO',
-          streamUrl: blobUrl,
-          source: 'device-file',
-        };
+  const handleCustomTracksAdded = useCallback(
+    (added: Track[], playFirst: boolean) => {
+      if (added.length === 0) return;
+      setCustomTracks((prev) => {
+        const addedIds = new Set(added.map((t) => t.id));
+        return [...added, ...prev.filter((t) => !addedIds.has(t.id))];
       });
-
-      setLibraryTracks((prev) => [...imported, ...prev]);
-      player.playTrack(imported[0], [...imported, ...libraryTracks]);
-      showToast(`Imported ${imported.length} audio ${imported.length === 1 ? 'file' : 'files'}`);
-      e.target.value = '';
+      if (playFirst) {
+        player.playTrack(added[0], [...added, ...customTracks, ...libraryTracks]);
+      }
+      showToast(
+        added.length === 1
+          ? `Added "${added[0].title}" to My Uploads`
+          : `Added ${added.length} songs to My Uploads`
+      );
     },
-    [libraryTracks, player, showToast]
+    [customTracks, libraryTracks, player, showToast]
+  );
+
+  const handleDeleteCustomTrack = useCallback(
+    async (trackId: string) => {
+      await deleteCustomTrack(trackId);
+      setCustomTracks((prev) => prev.filter((t) => t.id !== trackId));
+      showToast('Removed song from device storage');
+    },
+    [showToast]
   );
 
   const isCurrentLiked = player.currentTrack
@@ -163,17 +212,6 @@ export default function App() {
 
   return (
     <div className="h-[100dvh] w-full flex flex-col bg-[#070709] text-zinc-100 overflow-hidden">
-      {/* Hidden File Input for Local Audio Import */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="audio/*"
-        multiple
-        onChange={handleFilesSelected}
-        className="hidden"
-        aria-hidden="true"
-      />
-
       {/* Primary Workspace Row: 220px Desktop Sidebar + Fluid Scrollable Main */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         <Sidebar
@@ -185,7 +223,7 @@ export default function App() {
           onSelectLibraryFilter={setLibraryFilter}
           serverStatus={serverStatus}
           onOpenServerSettings={() => setServerModalOpen(true)}
-          onImportFiles={handleTriggerFileImport}
+          onImportFiles={handleOpenAddSong}
         />
 
         <main className="flex-1 min-w-0 h-full overflow-y-auto pulse-scroll">
@@ -206,6 +244,15 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleOpenAddSong}
+                className="min-h-[40px] px-3 flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-500/20 to-purple-500/25 border border-cyan-300/35 text-cyan-100 text-xs font-semibold active:scale-95 transition-transform cursor-pointer"
+                aria-label="Add Song"
+              >
+                <Plus className="w-3.5 h-3.5 text-cyan-300" />
+                <span>Add</span>
+              </button>
               <PWAInstallButton compact />
               <button
                 type="button"
@@ -235,6 +282,7 @@ export default function App() {
             {activeTab === 'library' && (
               <LibraryView
                 tracks={libraryTracks}
+                customTracks={customTracks}
                 filter={libraryFilter}
                 onChangeFilter={setLibraryFilter}
                 currentTrackId={player.currentTrack?.id ?? null}
@@ -244,21 +292,26 @@ export default function App() {
                 onPlayTrack={player.playTrack}
                 onPlayShuffleAll={handleShuffleAll}
                 onToggleLike={player.toggleLike}
+                onPlayNext={handlePlayNext}
                 onAddToQueue={handleAddToQueue}
-                onImportFiles={handleTriggerFileImport}
+                onAddToPlaylist={handleAddToPlaylist}
+                onDeleteCustomTrack={handleDeleteCustomTrack}
+                onImportFiles={handleOpenAddSong}
               />
             )}
 
             {activeTab === 'search' && (
               <SearchView
-                allTracks={libraryTracks}
+                allTracks={allLibraryTracks}
                 currentTrackId={player.currentTrack?.id ?? null}
                 isPlaying={player.isPlaying}
                 isBuffering={player.isBuffering}
                 likedIds={player.likedIds}
                 onPlayTrack={player.playTrack}
                 onToggleLike={player.toggleLike}
+                onPlayNext={handlePlayNext}
                 onAddToQueue={handleAddToQueue}
+                onAddToPlaylist={handleAddToPlaylist}
               />
             )}
 
@@ -338,6 +391,13 @@ export default function App() {
         onCycleRepeat={player.cycleRepeat}
         onToggleLike={() => player.currentTrack && player.toggleLike(player.currentTrack.id)}
         onOpenQueue={() => setActiveTab('queue')}
+      />
+
+      {/* Liquid-Glass + Add Song Modal */}
+      <AddSongModal
+        open={addSongOpen}
+        onClose={() => setAddSongOpen(false)}
+        onTracksAdded={handleCustomTracksAdded}
       />
 
       {/* LAN Server IP Settings Modal */}
